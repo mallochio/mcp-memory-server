@@ -24,7 +24,7 @@
   "vars": {
     // Comma-separated hostnames whose browser Origin may call /mcp (port-agnostic).
     // Requests with no Origin header (non-browser MCP clients) are always allowed.
-    "ALLOWED_ORIGIN_HOSTNAMES": "localhost,127.0.0.1,[::1]",
+    "ALLOWED_ORIGIN_HOSTNAMES": "mcp-memory.siddsantham.workers.dev,localhost,127.0.0.1,[::1]",
     // Comma-separated numeric GitHub user IDs allowed to sign in. Empty lets nobody in. Find yours as
     // "id" at https://api.github.com/users/<your-login>; anyone refused sees theirs on the refusal page.
     // It's checked again on every request, so removing an ID and redeploying shuts it out.
