@@ -6,6 +6,7 @@ import {
     type ConsentDescription,
     type OAuthHelpers
 } from '@cloudflare/workers-oauth-provider';
+import { isAllowedId as isAllowed, parseAllowedIds } from './access';
 
 /**
  * Sign-in through GitHub, after Cloudflare's remote-mcp-github-oauth template.
@@ -29,16 +30,10 @@ export type Props = {
  * Numeric GitHub user ids allowed to sign in. Ids, not logins: a login can be renamed and then
  * registered by someone else, but an id never changes hands. Empty or unset lets nobody in.
  */
-export const allowedIds = new Set(
-    String(env.ALLOWED_GITHUB_IDS ?? '')
-        .split(',')
-        .map(id => id.trim())
-        .filter(id => /^\d+$/.test(id))
-        .map(Number)
-);
+export const allowedIds = parseAllowedIds(env.ALLOWED_GITHUB_IDS);
 
 export function isAllowedId(githubId: number): boolean {
-    return allowedIds.has(githubId);
+    return isAllowed(allowedIds, githubId);
 }
 
 // The GitHub OAuth app's credentials, set with `npx wrangler secret put`. They aren't in wrangler.jsonc,

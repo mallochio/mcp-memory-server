@@ -28,7 +28,7 @@
     // Comma-separated numeric GitHub user IDs allowed to sign in. Empty lets nobody in. Find yours as
     // "id" at https://api.github.com/users/<your-login>; anyone refused sees theirs on the refusal page.
     // It's checked again on every request, so removing an ID and redeploying shuts it out.
-    "ALLOWED_GITHUB_IDS": ""
+    "ALLOWED_GITHUB_IDS": "9208406"
   }
   // Secrets GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET aren't listed here, so the first deploy can
   // run before the GitHub OAuth app exists. Set them with `npx wrangler secret put` once it does.
