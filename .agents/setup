@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Orb setup: npm dependencies, plus just, gh, and gh-signoff for the pre-push gate in .githooks.
+# Idempotent: every step skips work that is already done, so a warm snapshot finishes in seconds.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+JUST_VERSION=1.59.0
+GH_VERSION=2.108.0
+GH_SIGNOFF_VERSION=v0.4.1
+BIN="$HOME/.local/bin"
+mkdir -p "$BIN"
+
+step() {
+    local start=$SECONDS
+    echo "==> $1"
+    shift
+    "$@"
+    echo "    done in $((SECONDS - start))s"
+}
+
+case "$(uname -m)" in
+    x86_64) just_arch=x86_64 gh_arch=amd64 ;;
+    aarch64 | arm64) just_arch=aarch64 gh_arch=arm64 ;;
+    *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
+esac
+
+install_just() {
+    if [ "$("$BIN/just" --version 2>/dev/null)" = "just $JUST_VERSION" ]; then return; fi
+    curl -fsSL --compressed "https://github.com/casey/just/releases/download/$JUST_VERSION/just-$JUST_VERSION-$just_arch-unknown-linux-musl.tar.gz" |
+        tar -xz -C "$BIN" just
+}
+
+install_gh() {
+    if "$BIN/gh" --version 2>/dev/null | grep -q "gh version $GH_VERSION "; then return; fi
+    curl -fsSL --compressed "https://github.com/cli/cli/releases/download/v$GH_VERSION/gh_${GH_VERSION}_linux_$gh_arch.tar.gz" |
+        tar -xz -C "$BIN" --strip-components=2 "gh_${GH_VERSION}_linux_$gh_arch/bin/gh"
+}
+
+# Public repository: no GitHub sign-in needed. Signing off later needs GH_TOKEN (a project secret).
+install_gh_signoff() {
+    local dir="${XDG_DATA_HOME:-$HOME/.local/share}/gh/extensions/gh-signoff"
+    if [ "$(git -C "$dir" describe --tags --exact-match 2>/dev/null)" = "$GH_SIGNOFF_VERSION" ]; then return; fi
+    "$BIN/gh" extension remove signoff >/dev/null 2>&1 || true
+    env -u GH_TOKEN -u GITHUB_TOKEN "$BIN/gh" extension install basecamp/gh-signoff --pin "$GH_SIGNOFF_VERSION"
+}
+
+# npm ci always deletes node_modules, so run it only when the installed tree doesn't match the lockfile.
+install_node_modules() {
+    if [ -d node_modules ] && npm ls --all --silent >/dev/null 2>&1; then return; fi
+    npm ci --no-audit --no-fund
+}
+
+step "just $JUST_VERSION" install_just
+step "gh $GH_VERSION" install_gh
+step "gh-signoff $GH_SIGNOFF_VERSION" install_gh_signoff
+step "npm dependencies" install_node_modules
+step "git hooks" "$BIN/just" install-hooks
