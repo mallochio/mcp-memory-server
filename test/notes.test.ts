@@ -17,10 +17,8 @@ import {
 } from '../src/notes';
 import { findSecrets } from '../src/secrets';
 
-// Work agents sign in without personal access; the owner's personal app has it.
-const work: Viewer = { githubId: 9208406, login: 'mallochio', app: 'Test Client', personal: false };
-const owner: Viewer = { ...work, app: 'Personal Client', personal: true };
-const stranger: Viewer = { githubId: 4242, login: 'someone-else', app: 'Other', personal: true };
+const work: Viewer = { githubId: 9208406, login: 'mallochio', app: 'Test Client' };
+const other: Viewer = { githubId: 4242, login: 'someone-else', app: 'Other' };
 
 function setup() {
     return createTestDb() as unknown as D1Database;
@@ -51,11 +49,11 @@ describe('notes storage and search', () => {
         expect(first.scope).toBe('shared');
         expect(second.project).toBe('mcp-memory');
 
-        expect(ids(await recallNotes(db, work, { query: 'deployment' }))).toContain(first.id);
-        expect(ids(await recallNotes(db, work, { query: 'oauth' }))).toEqual([second.id]);
-        expect(await recallNotes(db, work, { query: 'wrangler', project: 'other' })).toEqual([]);
-        expect(await recallNotes(db, work, { query: 'wrangler', tag: 'testing' })).toEqual([]);
-        expect(ids(await recallNotes(db, work, { query: 'wrangler', tag: 'deploy' }))).toEqual([first.id]);
+        expect(ids(await recallNotes(db, { query: 'deployment' }))).toContain(first.id);
+        expect(ids(await recallNotes(db, { query: 'oauth' }))).toEqual([second.id]);
+        expect(await recallNotes(db, { query: 'wrangler', project: 'other' })).toEqual([]);
+        expect(await recallNotes(db, { query: 'wrangler', tag: 'testing' })).toEqual([]);
+        expect(ids(await recallNotes(db, { query: 'wrangler', tag: 'deploy' }))).toEqual([first.id]);
     });
 
     it('lists newest first with filters, limits, and a cursor to older pages', async () => {
@@ -64,31 +62,31 @@ describe('notes storage and search', () => {
         const second = await rememberNote(db, work, { topic: 'Second', text: 'two', project: 'alpha', tags: ['y'] });
         const third = await rememberNote(db, work, { topic: 'Third', text: 'three', project: 'beta', tags: ['x'] });
 
-        expect(ids((await listNotes(db, work, { project: 'alpha' })).notes)).toEqual([second.id, first.id]);
-        expect(ids((await listNotes(db, work, { tag: 'x' })).notes)).toEqual([third.id, first.id]);
+        expect(ids((await listNotes(db, { project: 'alpha' })).notes)).toEqual([second.id, first.id]);
+        expect(ids((await listNotes(db, { tag: 'x' })).notes)).toEqual([third.id, first.id]);
 
-        const page1 = await listNotes(db, work, { limit: 2 });
+        const page1 = await listNotes(db, { limit: 2 });
         expect(ids(page1.notes)).toEqual([third.id, second.id]);
         expect(page1.next_cursor).toBeDefined();
-        const page2 = await listNotes(db, work, { limit: 2, cursor: page1.next_cursor });
+        const page2 = await listNotes(db, { limit: 2, cursor: page1.next_cursor });
         expect(ids(page2.notes)).toEqual([first.id]);
         expect(page2.next_cursor).toBeUndefined();
-        await expect(listNotes(db, work, { cursor: 'garbage' })).rejects.toBeInstanceOf(UserError);
+        await expect(listNotes(db, { cursor: 'garbage' })).rejects.toBeInstanceOf(UserError);
     });
 
     it('soft-deletes and restores notes', async () => {
         const db = setup();
         const note = await rememberNote(db, work, { topic: 'Temporary', text: 'remove me later' });
 
-        expect(await forgetNote(db, work, note.id)).toEqual({ id: note.id, topic: 'Temporary' });
-        expect(await recallNotes(db, work, { query: 'temporary' })).toEqual([]);
-        expect((await listNotes(db, work, {})).notes).toEqual([]);
-        expect(await getNote(db, work, note.id)).toBeNull();
-        expect(await forgetNote(db, work, note.id)).toBeNull();
+        expect(await forgetNote(db, note.id)).toEqual({ id: note.id, topic: 'Temporary' });
+        expect(await recallNotes(db, { query: 'temporary' })).toEqual([]);
+        expect((await listNotes(db, {})).notes).toEqual([]);
+        expect(await getNote(db, note.id)).toBeNull();
+        expect(await forgetNote(db, note.id)).toBeNull();
 
-        expect(await restoreNote(db, work, note.id)).toEqual({ id: note.id, topic: 'Temporary' });
-        expect(ids((await listNotes(db, work, {})).notes)).toEqual([note.id]);
-        expect(await restoreNote(db, work, note.id)).toBeNull();
+        expect(await restoreNote(db, note.id)).toEqual({ id: note.id, topic: 'Temporary' });
+        expect(ids((await listNotes(db, {})).notes)).toEqual([note.id]);
+        expect(await restoreNote(db, note.id)).toBeNull();
     });
 
     it('quotes hostile FTS input and binds project and tag filters', async () => {
@@ -96,10 +94,10 @@ describe('notes storage and search', () => {
         const note = await rememberNote(db, work, { topic: 'Safe note', text: 'ordinary text', project: 'alpha' });
 
         expect(toAnyWordQuery('" OR 1=1 -- NEAR(foo)')).not.toContain('OR 1=1');
-        expect(await recallNotes(db, work, { query: '" OR 1=1 -- NEAR(foo)' })).toEqual([]);
-        expect(await recallNotes(db, work, { query: 'ordinary', project: "alpha' OR 1=1 --" })).toEqual([]);
-        await expect(recallNotes(db, work, { query: 'ordinary', tag: "x' OR 1=1 --" })).rejects.toBeInstanceOf(UserError);
-        expect(ids(await recallNotes(db, work, { query: 'ordinary', project: 'alpha' }))).toEqual([note.id]);
+        expect(await recallNotes(db, { query: '" OR 1=1 -- NEAR(foo)' })).toEqual([]);
+        expect(await recallNotes(db, { query: 'ordinary', project: "alpha' OR 1=1 --" })).toEqual([]);
+        await expect(recallNotes(db, { query: 'ordinary', tag: "x' OR 1=1 --" })).rejects.toBeInstanceOf(UserError);
+        expect(ids(await recallNotes(db, { query: 'ordinary', project: 'alpha' }))).toEqual([note.id]);
     });
 
     it('rejects oversized or invalid input', async () => {
@@ -115,63 +113,50 @@ describe('notes storage and search', () => {
         await expect(rememberNote(db, work, { topic: 'x', text: 'ok', source: 'https://u:hunter22@db.example.com' })).rejects.toBeInstanceOf(UserError);
         await expect(rememberNote(db, work, { topic: 'x', text: 'ok', decided_on: '2026-02-30' })).rejects.toBeInstanceOf(UserError);
         await expect(rememberNote(db, work, { topic: 'x', text: 'ok', kind: 'rumor' })).rejects.toBeInstanceOf(UserError);
-        await expect(listNotes(db, work, { limit: 51 })).rejects.toBeInstanceOf(UserError);
-        await expect(recallNotes(db, work, { query: 'ok', limit: 11 })).rejects.toBeInstanceOf(UserError);
+        await expect(listNotes(db, { limit: 51 })).rejects.toBeInstanceOf(UserError);
+        await expect(recallNotes(db, { query: 'ok', limit: 11 })).rejects.toBeInstanceOf(UserError);
         expect(normalizeProject('  My Project  ')).toBe('my-project');
         expect(normalizeTags(['#D1', 'd1', 'Cloudflare D1'])).toEqual(['d1', 'cloudflare-d1']);
     });
 });
 
-describe('personal scope', () => {
+describe('personal notes', () => {
     async function seed() {
         const db = setup();
-        const shared = await rememberNote(db, owner, { topic: 'Dentist shared', text: 'Team dentist plan covers checkups.' });
-        const mine = await rememberNote(db, owner, { topic: 'Dentist', text: 'My dentist appointment is on Tuesday.', scope: 'personal' });
-        const theirs = await rememberNote(db, stranger, { topic: 'Dentist', text: 'Their dentist appointment is Friday.', scope: 'personal' });
-        return { db, shared, mine, theirs };
+        const shared = await rememberNote(db, work, { topic: 'Dentist shared', text: 'Team dentist plan covers checkups.' });
+        const byScope = await rememberNote(db, work, { topic: 'Dentist', text: 'My dentist appointment is on Tuesday.', scope: 'personal' });
+        const byProject = await rememberNote(db, other, { topic: 'Dentist', text: 'Dentist reminder for Friday.', project: 'Personal' });
+        return { db, shared, byScope, byProject };
     }
 
-    it('takes ownership from the signed-in id and needs the personal grant to save', async () => {
-        const db = setup();
-        await expect(rememberNote(db, work, { topic: 'x', text: 'private', scope: 'personal' })).rejects.toThrow(/not granted/);
-        const note = await rememberNote(db, owner, { topic: 'x', text: 'private', scope: 'personal' });
-        expect(note.scope).toBe('personal');
+    it('leaves personal scope and the personal project out of recall and list by default', async () => {
+        const { db, shared } = await seed();
+        expect(ids(await recallNotes(db, { query: 'dentist' }))).toEqual([shared.id]);
+        expect(ids((await listNotes(db, {})).notes)).toEqual([shared.id]);
+        expect((await cleanupReport(db, {})).scanned).toBe(1);
     });
 
-    it('hides personal notes from recall and list unless asked, and only shows the owner their own', async () => {
-        const { db, shared, mine, theirs } = await seed();
+    it('returns personal notes from any agent when asked by scope or by project "personal"', async () => {
+        const { db, shared, byScope, byProject } = await seed();
+        const sorted = (notes: { id: number }[]) => ids(notes).sort((a, b) => a - b);
 
-        expect(ids(await recallNotes(db, owner, { query: 'dentist' }))).toEqual([shared.id]);
-        expect(ids((await listNotes(db, owner, {})).notes)).toEqual([shared.id]);
-        expect(ids(await recallNotes(db, owner, { query: 'dentist', scope: 'personal' }))).toEqual([mine.id]);
-        expect(ids(await recallNotes(db, owner, { query: 'dentist', scope: 'all' })).sort()).toEqual([shared.id, mine.id].sort());
-        expect(ids((await listNotes(db, stranger, { scope: 'personal' })).notes)).toEqual([theirs.id]);
+        expect(sorted(await recallNotes(db, { query: 'dentist', scope: 'personal' }))).toEqual([byScope.id, byProject.id]);
+        expect(sorted(await recallNotes(db, { query: 'dentist', scope: 'all' }))).toEqual([shared.id, byScope.id, byProject.id]);
+        expect(ids(await recallNotes(db, { query: 'dentist', project: 'personal' }))).toEqual([byProject.id]);
+        expect(ids((await listNotes(db, { project: 'personal' })).notes)).toEqual([byProject.id]);
+        expect(sorted((await listNotes(db, { scope: 'personal' })).notes)).toEqual([byScope.id, byProject.id]);
 
-        await expect(recallNotes(db, work, { query: 'dentist', scope: 'personal' })).rejects.toThrow(/not granted/);
-        await expect(listNotes(db, work, { scope: 'all' })).rejects.toThrow(/not granted/);
-        await expect(cleanupReport(db, work, { scope: 'personal' })).rejects.toThrow(/not granted/);
+        expect((await getNote(db, byScope.id))?.text).toBe('My dentist appointment is on Tuesday.');
+        expect(await forgetNote(db, byProject.id)).not.toBeNull();
+        expect(await restoreNote(db, byProject.id)).not.toBeNull();
     });
 
-    it('treats another user\'s or an ungranted app\'s personal ids as absent in get, forget, and restore', async () => {
-        const { db, mine } = await seed();
-
-        for (const viewer of [work, stranger]) {
-            expect(await getNote(db, viewer, mine.id)).toBeNull();
-            expect(await forgetNote(db, viewer, mine.id)).toBeNull();
-        }
-        expect((await getNote(db, owner, mine.id))?.text).toBe('My dentist appointment is on Tuesday.');
-
-        expect(await forgetNote(db, owner, mine.id)).not.toBeNull();
-        for (const viewer of [work, stranger]) expect(await restoreNote(db, viewer, mine.id)).toBeNull();
-        expect(await restoreNote(db, owner, mine.id)).not.toBeNull();
-    });
-
-    it('never lets a replacement cross between scopes or owners', async () => {
-        const { db, shared, mine, theirs } = await seed();
-        await expect(rememberNote(db, owner, { topic: 'x', text: 'y', supersedes: mine.id })).rejects.toBeInstanceOf(UserError);
-        await expect(rememberNote(db, owner, { topic: 'x', text: 'y', scope: 'personal', supersedes: shared.id })).rejects.toBeInstanceOf(UserError);
-        await expect(rememberNote(db, owner, { topic: 'x', text: 'y', scope: 'personal', supersedes: theirs.id })).rejects.toBeInstanceOf(UserError);
-        expect((await getNote(db, stranger, theirs.id))?.superseded_by).toBeUndefined();
+    it('never lets a replacement move a decision between shared and personal scope', async () => {
+        const { db, shared, byScope } = await seed();
+        await expect(rememberNote(db, work, { topic: 'x', text: 'y', supersedes: byScope.id })).rejects.toBeInstanceOf(UserError);
+        await expect(rememberNote(db, work, { topic: 'x', text: 'y', scope: 'personal', supersedes: shared.id })).rejects.toBeInstanceOf(UserError);
+        const replacement = await rememberNote(db, other, { topic: 'Dentist', text: 'Moved to Wednesday.', scope: 'personal', supersedes: byScope.id });
+        expect((await getNote(db, byScope.id))?.superseded_by).toBe(replacement.id);
     });
 });
 
@@ -182,11 +167,11 @@ describe('lighter recall', () => {
         const target = await rememberNote(db, work, { topic: 'Long rollback note', text: long });
         for (let i = 0; i < 7; i++) await rememberNote(db, work, { topic: `Rollback ${i}`, text: `rollback step ${i}` });
 
-        const results = await recallNotes(db, work, { query: 'rollback' });
+        const results = await recallNotes(db, { query: 'rollback' });
         expect(results).toHaveLength(5);
-        expect(await recallNotes(db, work, { query: 'rollback', limit: 10 })).toHaveLength(8);
+        expect(await recallNotes(db, { query: 'rollback', limit: 10 })).toHaveLength(8);
 
-        const preview = (await recallNotes(db, work, { query: 'rollback', limit: 10 })).find(note => note.id === target.id)!;
+        const preview = (await recallNotes(db, { query: 'rollback', limit: 10 })).find(note => note.id === target.id)!;
         expect(preview.truncated).toBe(true);
         expect(preview.excerpt.length).toBeLessThanOrEqual(EXCERPT_LENGTH);
         expect(preview.excerpt).toContain('rollback keyword');
@@ -196,8 +181,8 @@ describe('lighter recall', () => {
         expect(short.truncated).toBe(false);
         expect(short.excerpt).toMatch(/^rollback step \d$/);
 
-        expect((await getNote(db, work, target.id))?.text).toBe(long);
-        expect(await getNote(db, work, 9999)).toBeNull();
+        expect((await getNote(db, target.id))?.text).toBe(long);
+        expect(await getNote(db, 9999)).toBeNull();
     });
 });
 
@@ -219,11 +204,11 @@ describe('decisions and replacements', () => {
             supersedes: old.id
         });
 
-        const results = await recallNotes(db, work, { query: 'notes database choice' });
+        const results = await recallNotes(db, { query: 'notes database choice' });
         expect(ids(results)).toEqual([current.id, old.id]);
         expect(results[1]!.superseded_by).toBe(current.id);
-        expect((await getNote(db, work, old.id))?.superseded_by).toBe(current.id);
-        expect(await getNote(db, work, current.id)).toMatchObject({ supersedes: old.id, decided_on: '2026-06-01', kind: 'decision' });
+        expect((await getNote(db, old.id))?.superseded_by).toBe(current.id);
+        expect(await getNote(db, current.id)).toMatchObject({ supersedes: old.id, decided_on: '2026-06-01', kind: 'decision' });
 
         await expect(rememberNote(db, work, { topic: 'fork', text: 'another', supersedes: old.id })).rejects.toThrow(/already has an active replacement/);
         await expect(rememberNote(db, work, { topic: 'x', text: 'y', supersedes: 9999 })).rejects.toBeInstanceOf(UserError);
@@ -234,16 +219,16 @@ describe('decisions and replacements', () => {
         const old = await rememberNote(db, work, { topic: 'Editor', text: 'Use vim.', kind: 'preference' });
         const current = await rememberNote(db, work, { topic: 'Editor', text: 'Use helix.', kind: 'preference', supersedes: old.id });
 
-        await forgetNote(db, work, old.id);
-        await restoreNote(db, work, old.id);
-        expect((await getNote(db, work, old.id))?.superseded_by).toBe(current.id);
+        await forgetNote(db, old.id);
+        await restoreNote(db, old.id);
+        expect((await getNote(db, old.id))?.superseded_by).toBe(current.id);
 
-        await forgetNote(db, work, current.id);
-        expect((await getNote(db, work, old.id))?.superseded_by).toBeUndefined();
+        await forgetNote(db, current.id);
+        expect((await getNote(db, old.id))?.superseded_by).toBeUndefined();
 
         const another = await rememberNote(db, work, { topic: 'Editor', text: 'Use zed.', supersedes: old.id });
-        await expect(restoreNote(db, work, current.id)).rejects.toBeInstanceOf(UserError);
-        expect((await getNote(db, work, old.id))?.superseded_by).toBe(another.id);
+        await expect(restoreNote(db, current.id)).rejects.toBeInstanceOf(UserError);
+        expect((await getNote(db, old.id))?.superseded_by).toBe(another.id);
     });
 });
 
@@ -257,24 +242,24 @@ describe('lexical ranking', () => {
             text: 'The cache layer sits in front of the D1 database and a long explanation follows about many other unrelated details here.'
         });
         for (let i = 0; i < 3; i++) await rememberNote(db, work, { topic: `db ${i}`, text: `database note ${i}` });
-        expect(ids(await recallNotes(db, work, { query: 'cache database' })).slice(0, 2)).toEqual([both.id, repeated.id]);
+        expect(ids(await recallNotes(db, { query: 'cache database' })).slice(0, 2)).toEqual([both.id, repeated.id]);
     });
 
     it('puts an exact phrase first and logs after other notes with the same words', async () => {
         const db = setup();
         const scattered = await rememberNote(db, work, { topic: 'Ops', text: 'The token is short. Rotation happens monthly.' });
         const phrase = await rememberNote(db, work, { topic: 'Ops', text: 'Plan the token rotation for the long weekend before anyone ships.' });
-        expect(ids(await recallNotes(db, work, { query: 'token rotation' }))).toEqual([phrase.id, scattered.id]);
+        expect(ids(await recallNotes(db, { query: 'token rotation' }))).toEqual([phrase.id, scattered.id]);
 
         const log = await rememberNote(db, work, { topic: 'Deploy migrations', text: 'Ran deploy migrations today.', kind: 'log' });
         const rule = await rememberNote(db, work, { topic: 'Deploy migrations', text: 'Ran deploy migrations today.' });
-        expect(ids(await recallNotes(db, work, { query: 'deploy migrations' }))).toEqual([rule.id, log.id]);
+        expect(ids(await recallNotes(db, { query: 'deploy migrations' }))).toEqual([rule.id, log.id]);
     });
 
     it('still matches other word forms', async () => {
         const db = setup();
         const note = await rememberNote(db, work, { topic: 'Release', text: 'The deployment runs nightly.' });
-        expect(ids(await recallNotes(db, work, { query: 'deploys' }))).toEqual([note.id]);
+        expect(ids(await recallNotes(db, { query: 'deploys' }))).toEqual([note.id]);
     });
 });
 
@@ -288,7 +273,7 @@ describe('cleanup report', () => {
         const near2 = await rememberNote(db, work, { topic: 'Deploy', text: 'Never run the migration before the deploy on staging and production servers' });
         const replaced = await rememberNote(db, work, { topic: 'Lint', text: 'Run eslint with the strict config on every pull request today' });
         await rememberNote(db, work, { topic: 'Lint', text: 'Run eslint with the strict config on every pull request now', supersedes: replaced.id });
-        await rememberNote(db, owner, { topic: 'Style', text: 'Use tabs for indentation in Go files.', scope: 'personal' });
+        await rememberNote(db, work, { topic: 'Style', text: 'Use tabs for indentation in Go files.', scope: 'personal' });
 
         // Legacy rows were saved before the stronger patterns existed; insert one directly.
         const raw = db as unknown as { prepare(sql: string): { bind(...v: unknown[]): { run(): Promise<unknown> } } };
@@ -296,7 +281,7 @@ describe('cleanup report', () => {
         const dump = async () => (await db.prepare('SELECT * FROM notes ORDER BY id').all()).results;
         const before = JSON.stringify(await dump());
 
-        const report = await cleanupReport(db, work, {});
+        const report = await cleanupReport(db, {});
         expect(JSON.stringify(await dump())).toBe(before);
 
         expect(report.dry_run).toBe(true);
@@ -308,8 +293,9 @@ describe('cleanup report', () => {
         expect(report.likely_secrets.notes).toEqual([{ id: 9, project: '', kinds: ['password or credential'], fields: ['text'] }]);
         expect(JSON.stringify(report)).not.toContain('Hunter2');
 
-        const personal = await cleanupReport(db, owner, { scope: 'personal' });
+        const personal = await cleanupReport(db, { scope: 'personal' });
         expect(personal.scanned).toBe(1);
+        expect(personal.exact_duplicates.total).toBe(0);
     });
 });
 
@@ -335,6 +321,7 @@ describe('secret patterns', () => {
 
     it.each([
         ['Store the password in 1Password, never in notes.'],
+        // biome-ignore lint/suspicious/noTemplateCurlyInString: a literal ${...} placeholder is the input under test.
         ['password: ${DB_PASSWORD}'],
         ['Rotate the api key every 90 days.'],
         ['Build 4111 1111 1111 1112 failed'],

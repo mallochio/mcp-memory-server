@@ -3,7 +3,7 @@
  * It never writes, merges, or deletes; a person reviews the report and forgets notes one by one.
  */
 
-import { normalizeProject, parseScopeFilter, scopeCondition, type Viewer } from './notes';
+import { normalizeProject, parseScopeFilter, type ScopeFilter, scopeCondition } from './notes';
 import { findSecrets } from './secrets';
 
 const PAGE = 200;
@@ -20,7 +20,7 @@ export interface CleanupInput {
 
 interface Scanned {
     id: number;
-    group: string; // scope and owner: notes are only compared within one
+    group: string; // scope: notes are only compared within one
     project: string;
     topic?: string; // omitted when the topic itself looks like a secret
     hash: string;
@@ -51,15 +51,50 @@ function negations(text: string): string {
     return [...new Set((text.match(NEGATION) ?? []).map(word => word.toLowerCase()))].sort().join(',');
 }
 
-export async function cleanupReport(db: D1Database, viewer: Viewer, input: CleanupInput): Promise<CleanupReport> {
-    const scope = parseScopeFilter(input.scope);
-    const project = normalizeProject(input.project);
+interface Row {
+    id: number;
+    topic: string;
+    text: string;
+    project: string;
+    tags: string;
+    source: string;
+    scope: string;
+    supersedes: number | null;
+}
 
+type SecretFinding = CleanupReport['likely_secrets']['notes'][number];
+type NearPair = CleanupReport['near_duplicates']['pairs'][number];
+
+async function scanRow(row: Row): Promise<{ note: Scanned; secret?: SecretFinding }> {
+    const fields = Object.entries({ topic: row.topic, text: row.text, project: row.project, tags: row.tags, source: row.source });
+    const found = fields.map(([field, value]) => [field, findSecrets(value)] as const).filter(([, kinds]) => kinds.length);
+    const note: Scanned = {
+        id: row.id,
+        group: row.scope,
+        project: row.project,
+        ...(found.some(([field]) => field === 'topic') ? {} : { topic: row.topic }),
+        hash: await sha256(canonical(row.text)),
+        words: new Set(`${row.topic} ${row.text}`.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []),
+        negations: negations(row.text),
+        linked: new Set(row.supersedes != null ? [row.supersedes] : [])
+    };
+    if (!found.length) return { note };
+    const secret = {
+        id: row.id,
+        project: row.project,
+        kinds: [...new Set(found.flatMap(([, kinds]) => kinds))],
+        fields: found.map(([field]) => field)
+    };
+    return { note, secret };
+}
+
+/** Every active note in scope, read in id order a page at a time. */
+async function scanNotes(db: D1Database, scope: ScopeFilter, project: string) {
     const scanned: Scanned[] = [];
-    const secrets: CleanupReport['likely_secrets']['notes'] = [];
+    const secrets: SecretFinding[] = [];
     for (let after = 0; ; ) {
         const binds: unknown[] = [after];
-        const conditions = ['n.id > ?1', 'n.deleted_at IS NULL', scopeCondition(viewer, scope, binds)];
+        const conditions = ['n.id > ?1', 'n.deleted_at IS NULL', scopeCondition(scope)];
         if (project) {
             binds.push(project);
             conditions.push(`n.project = ?${binds.length}`);
@@ -67,49 +102,65 @@ export async function cleanupReport(db: D1Database, viewer: Viewer, input: Clean
         binds.push(PAGE);
         const { results } = await db
             .prepare(
-                `SELECT n.id, n.topic, n.text, n.project, n.tags, n.source, n.scope, n.owner_id, n.supersedes
+                `SELECT n.id, n.topic, n.text, n.project, n.tags, n.source, n.scope, n.supersedes
                  FROM notes AS n WHERE ${conditions.join(' AND ')} ORDER BY n.id LIMIT ?${binds.length}`
             )
             .bind(...binds)
-            .all<{
-                id: number;
-                topic: string;
-                text: string;
-                project: string;
-                tags: string;
-                source: string;
-                scope: string;
-                owner_id: number | null;
-                supersedes: number | null;
-            }>();
-
+            .all<Row>();
         for (const row of results) {
-            const fields = Object.entries({ topic: row.topic, text: row.text, project: row.project, tags: row.tags, source: row.source });
-            const found = fields.map(([field, value]) => [field, findSecrets(value)] as const).filter(([, kinds]) => kinds.length);
-            if (found.length) {
-                secrets.push({
-                    id: row.id,
-                    project: row.project,
-                    kinds: [...new Set(found.flatMap(([, kinds]) => kinds))],
-                    fields: found.map(([field]) => field)
-                });
-            }
-            scanned.push({
-                id: row.id,
-                group: `${row.scope}:${row.owner_id ?? ''}`,
-                project: row.project,
-                ...(found.some(([field]) => field === 'topic') ? {} : { topic: row.topic }),
-                hash: await sha256(canonical(row.text)),
-                words: new Set(`${row.topic} ${row.text}`.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []),
-                negations: negations(row.text),
-                linked: new Set(row.supersedes != null ? [row.supersedes] : [])
-            });
+            const { note, secret } = await scanRow(row);
+            scanned.push(note);
+            if (secret) secrets.push(secret);
         }
-        if (results.length < PAGE) break;
+        if (results.length < PAGE) return { scanned, secrets };
         after = results[results.length - 1]!.id;
     }
+}
 
-    // Exact duplicates: the same text, ignoring whitespace, within one scope and owner.
+/** Jaccard similarity of two word sets, or 0 when their sizes alone rule out reaching NEAR_THRESHOLD. */
+function similarity(a: Set<string>, b: Set<string>): number {
+    const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+    if (small.size < NEAR_THRESHOLD * large.size) return 0;
+    let shared = 0;
+    for (const word of small) if (large.has(word)) shared++;
+    return shared / (small.size + large.size - shared);
+}
+
+/**
+ * Pairs whose topic and text word sets reach NEAR_THRESHOLD, within one scope. Notes are compared
+ * only when they share an uncommon word; exact duplicates and replacement links are skipped.
+ */
+function findNearDuplicates(scanned: Scanned[]): NearPair[] {
+    const postings = new Map<string, Scanned[]>();
+    for (const note of scanned) {
+        for (const word of note.words) postings.set(`${note.group}:${word}`, [...(postings.get(`${note.group}:${word}`) ?? []), note]);
+    }
+    const candidatesOf = (note: Scanned) => {
+        const candidates = new Set<Scanned>();
+        for (const word of note.words) {
+            const list = postings.get(`${note.group}:${word}`)!;
+            if (list.length <= MAX_POSTINGS) for (const other of list) if (other.id > note.id) candidates.add(other);
+        }
+        return candidates;
+    };
+    const pairs: NearPair[] = [];
+    for (const note of scanned) {
+        for (const other of candidatesOf(note)) {
+            if (note.hash === other.hash || note.linked.has(other.id) || other.linked.has(note.id)) continue;
+            const score = similarity(note.words, other.words);
+            if (score >= NEAR_THRESHOLD) {
+                pairs.push({ ids: [note.id, other.id], similarity: Math.round(score * 100) / 100, possible_conflict: note.negations !== other.negations });
+            }
+        }
+    }
+    return pairs.sort((a, b) => b.similarity - a.similarity || a.ids[0] - b.ids[0]);
+}
+
+export async function cleanupReport(db: D1Database, input: CleanupInput): Promise<CleanupReport> {
+    const project = normalizeProject(input.project);
+    const { scanned, secrets } = await scanNotes(db, parseScopeFilter(input.scope, project), project);
+
+    // Exact duplicates: the same text, ignoring whitespace, within one scope.
     const byHash = new Map<string, Scanned[]>();
     for (const note of scanned) {
         const key = `${note.group}:${note.hash}`;
@@ -117,36 +168,7 @@ export async function cleanupReport(db: D1Database, viewer: Viewer, input: Clean
     }
     const exactGroups = [...byHash.values()].filter(group => group.length > 1);
     const exactIds = new Set(exactGroups.flat().map(note => note.id));
-
-    // Near-duplicates: word-set Jaccard similarity of topic and text at or above NEAR_THRESHOLD,
-    // compared only between notes that share an uncommon word.
-    const postings = new Map<string, Scanned[]>();
-    for (const note of scanned) {
-        for (const word of note.words) postings.set(`${note.group}:${word}`, [...(postings.get(`${note.group}:${word}`) ?? []), note]);
-    }
-    const byId = new Map(scanned.map(note => [note.id, note]));
-    const pairs: CleanupReport['near_duplicates']['pairs'] = [];
-    for (const note of scanned) {
-        const candidates = new Set<number>();
-        for (const word of note.words) {
-            const list = postings.get(`${note.group}:${word}`)!;
-            if (list.length > MAX_POSTINGS) continue;
-            for (const other of list) if (other.id > note.id) candidates.add(other.id);
-        }
-        for (const otherId of candidates) {
-            const other = byId.get(otherId)!;
-            if (note.hash === other.hash || note.linked.has(other.id) || other.linked.has(note.id)) continue;
-            const [small, large] = note.words.size <= other.words.size ? [note.words, other.words] : [other.words, note.words];
-            if (small.size < NEAR_THRESHOLD * large.size) continue;
-            let shared = 0;
-            for (const word of small) if (large.has(word)) shared++;
-            const similarity = shared / (small.size + large.size - shared);
-            if (similarity >= NEAR_THRESHOLD) {
-                pairs.push({ ids: [note.id, other.id], similarity: Math.round(similarity * 100) / 100, possible_conflict: note.negations !== other.negations });
-            }
-        }
-    }
-    pairs.sort((a, b) => b.similarity - a.similarity || a.ids[0] - b.ids[0]);
+    const pairs = findNearDuplicates(scanned);
 
     return {
         dry_run: true,

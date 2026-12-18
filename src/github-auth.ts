@@ -24,9 +24,6 @@ export type Props = {
     login: string; // GitHub login at sign-in, for display
     githubId: number; // GitHub's numeric user id: what the allowlist checks
     app: string; // the name the MCP client registered with (Codex, Claude, ...), self-reported
-    // Ticked by the person on the consent page, never by the app: lets this app read and change the
-    // signed-in user's personal notes. Tokens issued before this field existed lack it, so they can't.
-    personal?: boolean;
 };
 
 /**
@@ -65,7 +62,7 @@ export const githubHandler = {
             // Validation failures: redirect back to the client only when the library says it's safe.
             if (error instanceof AuthorizationError) {
                 if (error.redirectTo) return Response.redirect(error.redirectTo, 302);
-                return page(400, 'Sign-in failed', `<p>${escape(error.description)}</p><p>Start again from your MCP client.</p>`);
+                return page(400, 'Sign-in failed', `<p>${escapeHtml(error.description)}</p><p>Start again from your MCP client.</p>`);
             }
             if (error instanceof CimdFetchError) {
                 return page(400, 'Sign-in failed', '<p>This app could not be verified.</p>');
@@ -94,9 +91,8 @@ async function answerConsent(request: Request, oauth: OAuthHelpers): Promise<Res
 
     const approved = await oauth.approveConsent(request, handle);
     const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
-    const personal = form.get('personal') === 'yes';
     const { state, headers } = await oauth.beginUpstream(approved.request, {
-        data: { verifier, personal } satisfies UpstreamData,
+        data: { verifier } satisfies UpstreamData,
         headers: approved.headers
     });
 
@@ -112,7 +108,7 @@ async function answerConsent(request: Request, oauth: OAuthHelpers): Promise<Res
     return new Response(null, { status: 302, headers });
 }
 
-type UpstreamData = { verifier: string; personal: boolean };
+type UpstreamData = { verifier: string };
 
 async function githubCallback(request: Request, oauth: OAuthHelpers): Promise<Response> {
     const { request: authRequest, data, headers } = await oauth.finishUpstream<UpstreamData>(request);
@@ -134,7 +130,7 @@ async function githubCallback(request: Request, oauth: OAuthHelpers): Promise<Re
         return page(
             403,
             'Access refused',
-            `<p>The GitHub account <strong>${escape(user.login)}</strong> (user ID <strong>${user.id}</strong>) ` +
+            `<p>The GitHub account <strong>${escapeHtml(user.login)}</strong> (user ID <strong>${user.id}</strong>) ` +
                 'is not allowed to use this server.</p>' +
                 `<p>No access was granted. To be let in, send ${user.id} to whoever runs this server.</p>`,
             headers
@@ -146,7 +142,7 @@ async function githubCallback(request: Request, oauth: OAuthHelpers): Promise<Re
     const client = await oauth.lookupClient(authRequest.clientId);
     const app = client?.clientName?.trim().slice(0, 100) || 'an unnamed app';
 
-    const props: Props = { login: user.login, githubId: user.id, app, personal: data.personal === true };
+    const props: Props = { login: user.login, githubId: user.id, app };
     const { redirectTo } = await oauth.completeAuthorization({
         request: authRequest,
         userId: String(user.id), // numeric id: stable across renames, never contains ':'
@@ -205,12 +201,12 @@ function base64url(bytes: Uint8Array): string {
     return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-const escape = (value: string) => value.replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
+const escapeHtml = (value: string) => value.replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
 
 function consentPage(details: ConsentDescription, handle: string): string {
-    const name = escape(details.clientName);
+    const name = escapeHtml(details.clientName);
     const origin = details.clientDomain
-        ? `Published by <strong>${escape(details.clientDomain)}</strong>.`
+        ? `Published by <strong>${escapeHtml(details.clientDomain)}</strong>.`
         : 'This app registered itself; its name is not verified.';
     const loopback = details.redirectIsLoopback
         ? '<p class="warn">This sends access to an app on your computer. Continue only if you just started signing in from it.</p>'
@@ -218,12 +214,11 @@ function consentPage(details: ConsentDescription, handle: string): string {
     return layout(
         `Authorize ${name}`,
         `<h1>Allow <strong>${name}</strong> to use mcp-memory?</h1>
-<p>${origin} Access will be sent to <strong>${escape(details.redirectHost)}</strong>.</p>
+<p>${origin} Access will be sent to <strong>${escapeHtml(details.redirectHost)}</strong>.</p>
 ${loopback}
-<p>It will be able to save, search, forget and restore shared notes. Next you'll sign in with GitHub; only approved GitHub accounts get in.</p>
+<p>It will be able to save, search, forget and restore your notes. Next you'll sign in with GitHub; only approved GitHub accounts get in.</p>
 <form method="post" action="/authorize">
-  <input type="hidden" name="handle" value="${escape(handle)}">
-  <label class="personal"><input type="checkbox" name="personal" value="yes"><span>Also allow access to my <strong>personal notes</strong>. Leave this off for work agents.</span></label>
+  <input type="hidden" name="handle" value="${escapeHtml(handle)}">
   <button name="decision" value="deny">Deny</button>
   <button name="decision" value="approve" class="primary">Continue with GitHub</button>
 </form>`
@@ -235,7 +230,7 @@ function page(status: number, title: string, body: string, headers = new Headers
     headers.set('Content-Security-Policy', "frame-ancestors 'none'");
     headers.set('X-Frame-Options', 'DENY');
     headers.delete('Location');
-    return new Response(layout(escape(title), `<h1>${escape(title)}</h1>${body}`), { status, headers });
+    return new Response(layout(escapeHtml(title), `<h1>${escapeHtml(title)}</h1>${body}`), { status, headers });
 }
 
 function layout(title: string, body: string): string {
@@ -249,8 +244,7 @@ function layout(title: string, body: string): string {
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; }
   h1 { font-size: 1.3rem; font-weight: 500; }
   .warn { padding: .75rem; border-left: 4px solid #d97706; background: color-mix(in srgb, #d97706 12%, transparent); }
-  form { display: flex; flex-wrap: wrap; gap: .75rem; justify-content: flex-end; margin-top: 2rem; }
-  label.personal { flex-basis: 100%; display: flex; gap: .5rem; align-items: baseline; }
+  form { display: flex; gap: .75rem; justify-content: flex-end; margin-top: 2rem; }
   button { font: inherit; padding: .6rem 1.2rem; border-radius: 6px; border: 1px solid #8888; background: transparent; color: inherit; cursor: pointer; }
   button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
 </style>

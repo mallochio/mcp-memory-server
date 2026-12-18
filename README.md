@@ -21,12 +21,13 @@ This fork adds project and tag fields, a `list` tool, request and storage limits
 
 ## Personal notes
 
-Notes are `shared` by default: every allowlisted GitHub account sees them. A `personal` note belongs to the numeric GitHub ID that saved it, taken from the access token and never from a tool argument.
+A note is personal when its `scope` is `personal` or its project is `personal`. Every allowlisted account and app can read and change personal notes; the split only keeps them out of work.
 
-- An app can touch personal notes only if the person ticked **Also allow access to my personal notes** on the consent page when it signed in. The app can't tick it for itself. Leave it off for work agents. Tokens issued before this change have no grant.
-- `recall`, `list`, and `cleanup_report` cover shared notes unless `scope` is `personal` or `all`; both need the grant. `get`, `forget`, and `restore` treat a personal note the caller may not see exactly like a missing id.
-- Notes saved before migration `0004` stay shared. Moving any of them to personal is a manual, reviewed step.
-- Shared and personal notes share one FTS index, so BM25 statistics mix both. Results never do.
+- `recall`, `list`, and `cleanup_report` leave personal notes out by default, so a coding task doesn't pull them in. Pass `scope: "personal"` or `scope: "all"`, or `project: "personal"`, to include them.
+- `get`, `forget`, and `restore` work on any note by id.
+- A replacement must stay in the same scope as the note it replaces.
+- `owner_id` records which GitHub ID saved a personal note. Migration `0004` requires it, but it grants nothing.
+- Notes saved before migration `0004` stay shared.
 
 ## Decisions and replacements
 
@@ -65,12 +66,22 @@ There's no URL to configure: every token is bound to the address the request cam
 - Remembered text is untrusted input. Read tools return a warning, but the server cannot prevent a model from treating a memory as an instruction. Do not store secrets; obvious private keys and API tokens are rejected, and the rule is still not complete.
 - There is no per-user rate limit and no hard-delete. The active-note cap and request cap bound ordinary cost, while OAuth limits access to the allowlisted account. Review the Cloudflare usage dashboard during the trial.
 
-## Tests
+## Checks
+
+There is no hosted CI. Checks run locally and gate every push to `main`:
 
 ```sh
-npm test           # storage, search ranking, scopes, replacements, cleanup, secret patterns, and allowlist tests
-npm run typecheck
+just install-hooks   # once per clone: use the committed hooks in .githooks
+just check           # Biome lint, tsc, and the vitest suite
 ```
+
+Requires [`just`](https://just.systems), `gh`, and `gh extension install basecamp/gh-signoff`.
+
+The `pre-push` hook runs only for pushes to `main`. It refuses a dirty working tree or a commit other than `HEAD`, because the checks run on the working tree. It then runs `just check`. If that passes, it pushes the commit to the scratch branch `signoff-staging` and runs `gh signoff --commit <sha>`. GitHub accepts a status only for a commit it already has, and the status belongs to the commit, so the push to `main` that follows already carries the green `signoff` status. A ruleset that requires `signoff` on `main` therefore admits gated pushes and rejects pushes that skipped the hook. A push to any other branch is not checked.
+
+`just signoff` checks and signs off a `HEAD` that is already on GitHub.
+
+Biome lints with its recommended rules, a cognitive-complexity limit of 15, and a ban on `@ts-ignore`. A `biome-ignore` comment must give a reason. The formatter is off.
 
 ## Local development
 

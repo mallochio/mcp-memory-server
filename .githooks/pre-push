@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Gate every push to main on `just check`, then sign off the pushed commit with `gh signoff`.
+#
+# GitHub accepts a commit status only for a commit it already has, and a ruleset that requires the
+# signoff status on main rejects a push whose commit has none. So before main moves, the commit is
+# pushed to the scratch branch signoff-staging and signed off there; the status belongs to the
+# commit, so the push to main that follows finds it. Pushes to other branches are not checked.
+set -euo pipefail
+
+remote="$1"
+zero=0000000000000000000000000000000000000000
+
+fail() {
+    echo "pre-push: $1" >&2
+    exit 1
+}
+
+while read -r _local_ref local_sha remote_ref _remote_sha; do
+    [ "$remote_ref" = refs/heads/main ] || continue
+    [ "$local_sha" != "$zero" ] || continue
+    [ -z "$(git status --porcelain)" ] || fail "commit or stash your changes first: the check runs on the working tree."
+    [ "$local_sha" = "$(git rev-parse HEAD)" ] || fail "check out $local_sha before pushing it to main: the check runs on HEAD."
+    command -v just >/dev/null || fail "install just (https://just.systems) to run the checks."
+    command -v gh >/dev/null || fail "install gh and run 'gh extension install basecamp/gh-signoff' to sign off."
+
+    just check </dev/null || fail "just check failed; main was not pushed."
+    git push --quiet --no-verify --force "$remote" "$local_sha:refs/heads/signoff-staging" </dev/null
+    gh signoff --commit "$local_sha" </dev/null || fail "gh signoff failed; main was not pushed."
+done
