@@ -24,6 +24,9 @@ export type Props = {
     login: string; // GitHub login at sign-in, for display
     githubId: number; // GitHub's numeric user id: what the allowlist checks
     app: string; // the name the MCP client registered with (Codex, Claude, ...), self-reported
+    // Ticked by the person on the consent page, never by the app: lets this app read and change the
+    // signed-in user's personal notes. Tokens issued before this field existed lack it, so they can't.
+    personal?: boolean;
 };
 
 /**
@@ -91,8 +94,9 @@ async function answerConsent(request: Request, oauth: OAuthHelpers): Promise<Res
 
     const approved = await oauth.approveConsent(request, handle);
     const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
+    const personal = form.get('personal') === 'yes';
     const { state, headers } = await oauth.beginUpstream(approved.request, {
-        data: { verifier } satisfies UpstreamData,
+        data: { verifier, personal } satisfies UpstreamData,
         headers: approved.headers
     });
 
@@ -108,7 +112,7 @@ async function answerConsent(request: Request, oauth: OAuthHelpers): Promise<Res
     return new Response(null, { status: 302, headers });
 }
 
-type UpstreamData = { verifier: string };
+type UpstreamData = { verifier: string; personal: boolean };
 
 async function githubCallback(request: Request, oauth: OAuthHelpers): Promise<Response> {
     const { request: authRequest, data, headers } = await oauth.finishUpstream<UpstreamData>(request);
@@ -142,7 +146,7 @@ async function githubCallback(request: Request, oauth: OAuthHelpers): Promise<Re
     const client = await oauth.lookupClient(authRequest.clientId);
     const app = client?.clientName?.trim().slice(0, 100) || 'an unnamed app';
 
-    const props: Props = { login: user.login, githubId: user.id, app };
+    const props: Props = { login: user.login, githubId: user.id, app, personal: data.personal === true };
     const { redirectTo } = await oauth.completeAuthorization({
         request: authRequest,
         userId: String(user.id), // numeric id: stable across renames, never contains ':'
@@ -216,9 +220,10 @@ function consentPage(details: ConsentDescription, handle: string): string {
         `<h1>Allow <strong>${name}</strong> to use mcp-memory?</h1>
 <p>${origin} Access will be sent to <strong>${escape(details.redirectHost)}</strong>.</p>
 ${loopback}
-<p>It will be able to save, search, forget and restore your notes. Next you'll sign in with GitHub; only approved GitHub accounts get in.</p>
+<p>It will be able to save, search, forget and restore shared notes. Next you'll sign in with GitHub; only approved GitHub accounts get in.</p>
 <form method="post" action="/authorize">
   <input type="hidden" name="handle" value="${escape(handle)}">
+  <label class="personal"><input type="checkbox" name="personal" value="yes"><span>Also allow access to my <strong>personal notes</strong>. Leave this off for work agents.</span></label>
   <button name="decision" value="deny">Deny</button>
   <button name="decision" value="approve" class="primary">Continue with GitHub</button>
 </form>`
@@ -244,7 +249,8 @@ function layout(title: string, body: string): string {
   body { font: 16px/1.5 system-ui, sans-serif; max-width: 34rem; margin: 3rem auto; padding: 0 1rem; }
   h1 { font-size: 1.3rem; font-weight: 500; }
   .warn { padding: .75rem; border-left: 4px solid #d97706; background: color-mix(in srgb, #d97706 12%, transparent); }
-  form { display: flex; gap: .75rem; justify-content: flex-end; margin-top: 2rem; }
+  form { display: flex; flex-wrap: wrap; gap: .75rem; justify-content: flex-end; margin-top: 2rem; }
+  label.personal { flex-basis: 100%; display: flex; gap: .5rem; align-items: baseline; }
   button { font: inherit; padding: .6rem 1.2rem; border-radius: 6px; border: 1px solid #8888; background: transparent; color: inherit; cursor: pointer; }
   button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
 </style>

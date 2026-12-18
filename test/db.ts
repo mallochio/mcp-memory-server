@@ -11,7 +11,8 @@ export function createTestDb() {
     for (const file of [
         '0001_create_notes.sql',
         '0002_add_created_with.sql',
-        '0003_add_project_and_tags.sql'
+        '0003_add_project_and_tags.sql',
+        '0004_personal_scope_and_replacements.sql'
     ]) {
         sqlite.exec(readFileSync(join(root, 'migrations', file), 'utf8'));
     }

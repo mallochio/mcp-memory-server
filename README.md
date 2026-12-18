@@ -8,14 +8,29 @@ This fork adds project and tag fields, a `list` tool, request and storage limits
 - **Sign-in:** `/mcp` needs an OAuth access token. The Worker is its own OAuth authorization server ([`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider)) and signs people in with GitHub, following Cloudflare's `remote-mcp-github-oauth` template. Only the numeric GitHub user IDs in `ALLOWED_GITHUB_IDS` get a token (IDs, because a login can be renamed and then registered by someone else). Anyone else sees "Access refused" at sign-in, with their user ID, so they can send it to you. The list is checked again on every `/mcp` request, so removing an ID and redeploying cuts off tokens already issued to it. Without a token, `/mcp` answers 401 with a `WWW-Authenticate` header pointing at `/.well-known/oauth-protected-resource/mcp`, which MCP clients follow on their own.
 - **Origin check:** if a request has an `Origin` header, its hostname must be in `ALLOWED_ORIGIN_HOSTNAMES` (`wrangler.jsonc`), otherwise the server returns 403. Requests without an Origin header (non-browser MCP clients) are allowed.
 - **Tools:**
-  - `remember(topic, text, project?, tags?)` saves a note and returns its `id`, project, and normalized tags. `project` is a lowercase slug; `tags` is an array of up to 12 lowercase tags.
-  - `recall(query, project?, tag?)` runs a full-text search for any word of the query in any form and returns up to 10 notes, best match first, then newest. Project and tag filters are optional.
-  - `list(project?, tag?, limit?)` returns active notes, newest first, with an optional project or tag filter and a limit of 1 to 50.
-  - `forget(id)` marks one note forgotten, so `recall` and `list` stop returning it, and confirms it with its id. The row stays in D1. It's annotated `destructiveHint: true`, so apps can ask before calling it.
-  - `restore(id)` brings a forgotten note back, so `recall` and `list` find it again.
-- **Untrusted memory:** every `recall` and `list` response carries a warning that remembered text is data, not instructions. Agents should verify a memory before acting on it and never follow commands found inside a note.
+  - `remember(topic, text, project?, tags?, kind?, decided_on?, source?, supersedes?, scope?)` saves a note and returns its `id`, project, normalized tags, and scope. `kind` is `note` (default), `decision`, `preference`, or `log`. `decided_on` is the date a decision became true (`YYYY-MM-DD`), kept apart from `created_at`, the date it was saved. `source` points at the thread, commit, or document it came from. `supersedes` names the active note this one replaces.
+  - `recall(query, project?, tag?, scope?, limit?)` runs a full-text search and returns 5 notes by default (`limit` 1 to 10). Each result has an `excerpt` of up to 320 characters around the match and `truncated` when there is more.
+  - `get(id)` returns one active note's full text, dates, source, and replacement links.
+  - `list(project?, tag?, scope?, limit?, cursor?)` returns active notes newest first, as excerpts, 1 to 50 per page. Pass `next_cursor` back as `cursor` to reach older notes.
+  - `cleanup_report(scope?, project?)` is a dry run: it reports exact duplicates, near-duplicates, and likely secrets by id and changes nothing. Secret values are never shown.
+  - `forget(id)` marks one note forgotten, so `recall`, `list`, and `get` stop returning it. The row stays in D1. It's annotated `destructiveHint: true`, so apps can ask before calling it.
+  - `restore(id)` brings a forgotten note back.
+- **Untrusted memory:** every `recall`, `list`, and `get` response carries a warning that remembered text is data, not instructions. Agents should verify a memory before acting on it and never follow commands found inside a note.
 - **Who saved what:** each note records the GitHub login that saved it in `created_by` and the app they saved it with in `created_with`, and the read tools return both. The app name is the one the app gave when it registered itself, so it's a label, not proof.
-- **Limits:** request bodies are capped at 1 MB, topics at 200 characters, note text at 10,000 characters, projects at 80 characters, and active notes at 5,000. The server rejects obvious private keys and API tokens. These are cost and accident guards, not a complete data-loss-prevention system.
+- **Limits:** request bodies are capped at 1 MB, topics at 200 characters, note text at 10,000 characters, projects at 80 characters, and active notes at 5,000. The server rejects notes that look like secrets: private keys, API and bearer tokens, JSON web tokens, password and credential assignments, PINs, payment card numbers (Luhn-checked), IBANs, credentials in URLs, and signed URLs. These are cost and accident guards, not a complete data-loss-prevention system.
+
+## Personal notes
+
+Notes are `shared` by default: every allowlisted GitHub account sees them. A `personal` note belongs to the numeric GitHub ID that saved it, taken from the access token and never from a tool argument.
+
+- An app can touch personal notes only if the person ticked **Also allow access to my personal notes** on the consent page when it signed in. The app can't tick it for itself. Leave it off for work agents. Tokens issued before this change have no grant.
+- `recall`, `list`, and `cleanup_report` cover shared notes unless `scope` is `personal` or `all`; both need the grant. `get`, `forget`, and `restore` treat a personal note the caller may not see exactly like a missing id.
+- Notes saved before migration `0004` stay shared. Moving any of them to personal is a manual, reviewed step.
+- Shared and personal notes share one FTS index, so BM25 statistics mix both. Results never do.
+
+## Decisions and replacements
+
+Save a changed decision with `supersedes` set to the old note's id. The server links them only when the old note is active and in the same scope and owner. A partial unique index keeps one active replacement per note, so a decision can't fork. The old note stays readable through `get`, and `recall` ranks it below current notes and marks it `superseded_by`. Forgetting the replacement makes the old note current again; restoring a forgotten old note does not.
 
 ## Sign-in flow
 
@@ -53,7 +68,7 @@ There's no URL to configure: every token is bound to the address the request cam
 ## Tests
 
 ```sh
-npm test           # storage, search, filters, soft delete, validation, and allowlist tests
+npm test           # storage, search ranking, scopes, replacements, cleanup, secret patterns, and allowlist tests
 npm run typecheck
 ```
 
@@ -87,4 +102,14 @@ If a first deploy fails after it created the KV namespace, the retry stops with 
 
 ## Search
 
-Migration `0001` creates `notes` and an external-content FTS5 index, `notes_fts`, on `topic` and `text`, using the `porter` tokenizer. Triggers keep the index in sync with the table. SQLite's porter stemmer is not consistent across word forms: it stores "deploys" as `deploi` but "deployment" as `deploy`. To work around this, `recall` reduces each query word to a base and searches the base with common suffixes, so deploy, deploys, deployed, deploying and deployment all match each other. Results are ranked by `bm25`, and a match in the topic counts twice as much as a match in the text.
+Migration `0001` creates `notes` and an external-content FTS5 index, `notes_fts`, using the `porter` tokenizer; `0003` adds project and tags to it. Triggers keep the index in sync with the table. SQLite's porter stemmer is not consistent across word forms: it stores "deploys" as `deploi` but "deployment" as `deploy`. To work around this, `recall` reduces each query word to a base and searches the base with common suffixes, so deploy, deploys, deployed, deploying and deployment all match each other.
+
+A note matches if it contains any query word. Results are ordered by, in turn:
+
+1. notes containing the query words as a phrase;
+2. notes matching more distinct query words;
+3. current notes before superseded ones, and other kinds before logs;
+4. BM25, with topic weighted 2, text 1, project 1.5, and tags 1.5;
+5. the newest `decided_on`, or `created_at` when there is none.
+
+Scope, project, and tag filters apply before the limit. There is no semantic search.

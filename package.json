@@ -1,6 +1,6 @@
 {
   "name": "mcp-memory",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Stateless MCP memory server on Cloudflare Workers + D1",
   "scripts": {
     "dev": "wrangler d1 migrations apply mcp-memory --local -y && wrangler dev",
