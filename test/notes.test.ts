@@ -405,7 +405,8 @@ describe('kinds', () => {
 
         expect((await getNote(db, state.id, at(30.5)))?.caution).toBeUndefined();
         expect((await getNote(db, state.id, at(31.5)))?.caution).toMatch(/^31 days old/);
-        expect((await getNote(db, log.id, at(45)))?.caution).toMatch(/^45 days old/);
+        // Half a day past the boundary: the log note is saved a moment after the state note that `at` counts from.
+        expect((await getNote(db, log.id, at(45.5)))?.caution).toMatch(/^45 days old/);
         expect((await getNote(db, decision.id, at(400)))?.caution).toBeUndefined();
 
         const recalled = await recallNotes(db, { query: 'quokka rollout' }, { now: at(45) });

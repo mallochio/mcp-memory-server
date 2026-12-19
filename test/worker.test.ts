@@ -1,0 +1,89 @@
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+import { build } from 'esbuild';
+import { Miniflare, Response } from 'miniflare';
+import { expect, it } from 'vitest';
+import { unstable_splitSqlQuery } from 'wrangler';
+import { z } from 'zod';
+
+const origin = 'https://memory.example';
+const resource = `${origin}/mcp`;
+const redirect = 'https://client.example/callback';
+const text = (value: string) => ({ type: 'text' as const, value });
+
+it('carries the signed-in viewer through the Durable Object into D1 without an MCP session', async ({ onTestFinished }) => {
+    const bundle = await build({
+        entryPoints: ['src/index.ts'], bundle: true, write: false, format: 'esm',
+        conditions: ['workerd', 'worker'], external: ['cloudflare:*', 'node:*']
+    });
+    const mf = new Miniflare({ workers: [{
+        config: {
+            name: 'memory', compatibilityDate: '2026-11-01', compatibilityFlags: ['nodejs_compat'],
+            manifest: { mainModule: 'index.js', modules: { 'index.js': { type: 'esm', contents: bundle.outputFiles[0].text } } },
+            exports: { Memory: { type: 'durable-object', storage: 'sqlite' } },
+            env: {
+                MEMORY: { type: 'durable-object', worker: 'memory', exportName: 'Memory' },
+                DB: { type: 'd1', id: 'notes' }, OAUTH_KV: { type: 'kv', id: 'oauth' },
+                ALLOWED_GITHUB_IDS: text('42'), GITHUB_CLIENT_ID: text('test'), GITHUB_CLIENT_SECRET: text('fixture')
+            }
+        },
+        dev: { outboundService: { type: 'fetcher', handler(request) {
+            if (request.url === 'https://github.com/login/oauth/access_token') return Response.json({ access_token: 'fixture' });
+            if (request.url === 'https://api.github.com/user') return Response.json({ id: 42, login: 'alice' });
+            throw new Error('Unexpected outbound request');
+        } } }
+    }] });
+    onTestFinished(() => mf.dispose());
+    const db = await mf.getD1Database('DB');
+    for (const file of readdirSync('migrations').sort()) {
+        const sql = readFileSync(`migrations/${file}`, 'utf8');
+        await db.batch(unstable_splitSqlQuery(sql).map(statement => db.prepare(statement)));
+    }
+
+    const send = (path: string, init = {}) => mf.dispatchFetch(origin + path, { redirect: 'manual', ...init });
+    expect((await send('/mcp')).status).toBe(401);
+    const registration = await send('/register', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ client_name: 'fixture', redirect_uris: [redirect], token_endpoint_auth_method: 'none' })
+    });
+    const { client_id } = z.object({ client_id: z.string() }).parse(await registration.json());
+    const code_verifier = 'a'.repeat(64);
+    const consent = await send(`/authorize?${new URLSearchParams({
+        response_type: 'code', redirect_uri: redirect, client_id, resource, state: 'test',
+        code_challenge: createHash('sha256').update(code_verifier).digest('base64url'), code_challenge_method: 'S256'
+    })}`);
+    const handle = (await consent.text()).match(/name="handle" value="([^"]+)"/)![1];
+    const approved = await send('/authorize', {
+        method: 'POST', headers: { origin, cookie: consent.headers.get('set-cookie')!.split(';')[0] },
+        body: new URLSearchParams({ handle, decision: 'approve' })
+    });
+    const state = new URL(approved.headers.get('location')!).searchParams.get('state')!;
+    const callback = await send(`/callback?${new URLSearchParams({ code: 'test', state })}`, {
+        headers: { cookie: approved.headers.getSetCookie().map(c => c.split(';')[0]).join('; ') }
+    });
+    const code = new URL(callback.headers.get('location')!).searchParams.get('code')!;
+    const token = await send('/token', {
+        method: 'POST', body: new URLSearchParams({ grant_type: 'authorization_code', code, client_id, redirect_uri: redirect, code_verifier, resource })
+    });
+    const { access_token } = z.object({ access_token: z.string() }).parse(await token.json());
+    const post = (body: string, headers = {}) => send('/mcp', {
+        method: 'POST', body, headers: { authorization: `Bearer ${access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers }
+    });
+    expect((await post('{}', { origin: 'https://other.example' })).status).toBe(403);
+    expect((await post('x'.repeat(1_000_001))).status).toBe(413);
+    const rpc = async (method: string, params: object) => {
+        const response = await post(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }));
+        expect(response.status).toBe(200);
+        const body = await response.text();
+        return JSON.parse(body.match(/^data: (.+)$/m)?.[1] ?? body).result;
+    };
+    expect((await rpc('tools/list', {})).tools).toHaveLength(8);
+    const call = async (name: string, args: object) => (await rpc('tools/call', { name, arguments: args })).structuredContent;
+    const { id } = await call('remember', { topic: 'test', text: 'apples', kind: 'state' });
+    expect((await call('get', { id })).note).toMatchObject({ created_by: 'alice', created_with: 'fixture', text: 'apples' });
+    expect((await call('recall', { query: 'apples' })).notes[0].id).toBe(id);
+    expect((await call('cleanup_report', {})).scanned).toBe(1);
+    await call('forget', { id });
+    expect((await call('list', {})).notes).toEqual([]);
+    expect((await call('restore', { id })).id).toBe(id);
+});

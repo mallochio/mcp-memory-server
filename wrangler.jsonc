@@ -5,6 +5,8 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
+  "durable_objects": { "bindings": [{ "name": "MEMORY", "class_name": "Memory" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Memory"] }],
   "d1_databases": [
     {
       // No database_id: the first `npm run deploy` creates the database, and later deploys find it by name.

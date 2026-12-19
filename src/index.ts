@@ -1,4 +1,4 @@
-import { env } from 'cloudflare:workers';
+import { DurableObject, env } from 'cloudflare:workers';
 import OAuthProvider from '@cloudflare/workers-oauth-provider';
 import { createMcpHandler, originValidationResponse } from '@modelcontextprotocol/server';
 import { type AuthEnv, githubHandler, isAllowedId, type Props } from './github-auth';
@@ -57,22 +57,33 @@ const mcpApi = {
         const originError = originValidationResponse(request, allowedOriginHostnames);
         if (originError) return originError;
 
+        const viewer: Viewer = { githubId: props.githubId, login: props.login, app: props.app };
+        const forwarded = new Request(request);
+        forwarded.headers.delete('authorization');
+        return env.MEMORY.getByName(String(props.githubId)).handle(forwarded, viewer);
+    }
+};
+
+// Keep SDK schema construction, note scans and vector scoring off the Free HTTP Worker's 10 ms budget.
+// D1 remains the only source of notes. Never share a server or viewer across requests.
+export class Memory extends DurableObject<Env> {
+    async handle(request: Request, viewer: Viewer): Promise<Response> {
         const limited = await limitRequestBody(request);
         if (limited instanceof Response) return limited;
-
-        // A fresh McpServer per request, acting as this user and app; no session state is kept.
-        // 2025-era clients are served by the SDK's stateless fallback (no session id; GET/DELETE answer 405).
-        const viewer: Viewer = { githubId: props.githubId, login: props.login, app: props.app };
         const runtime: Runtime = {
             embed,
             // Usage counts are bookkeeping: a failure is logged and never reaches the caller.
             defer: work =>
-                ctx.waitUntil(work.catch(error => console.warn(JSON.stringify({ message: 'Deferred work failed.', error: String(error) }))))
+                this.ctx.waitUntil(
+                    work.catch(error => console.warn(JSON.stringify({ message: 'Deferred work failed.', error: String(error) })))
+                )
         };
-        const mcp = createMcpHandler(() => buildServer(env.DB, viewer, runtime), { legacy: 'stateless' });
+        // A fresh McpServer per request, acting as this user and app; no session state is kept.
+        // 2025-era clients are served by the SDK's stateless fallback (no session id; GET/DELETE answer 405).
+        const mcp = createMcpHandler(() => buildServer(this.env.DB, viewer, runtime), { legacy: 'stateless' });
         return mcp.fetch(limited);
     }
-};
+}
 
 // Every token is bound to the address clients connect to: https://mcp-memory.<subdomain>.workers.dev/mcp
 // once deployed, http://localhost:8787/mcp under `npm run dev`.

@@ -57,6 +57,9 @@ The GitHub token is used once to read the user's login and ID and is not stored.
 | `OAUTH_KV` | KV binding | OAuth state, clients, grants and tokens |
 | `DB` | D1 binding | The notes, their embeddings, and usage counts |
 | `AI` | Workers AI binding | Embeds notes and queries with `@cf/baai/bge-small-en-v1.5` |
+| `MEMORY` | SQLite-backed Durable Object | Runs the MCP SDK and note operations after authentication, one object per GitHub ID. No notes or sessions are stored in the object. |
+
+The HTTP Worker checks OAuth, the GitHub allowlist and Origin before dispatching to `Memory`. This keeps SDK setup, cleanup scans and vector scoring out of the [Free HTTP CPU budget](https://developers.cloudflare.com/workers/platform/limits/). Each accepted MCP request also uses the account's [Durable Object allowance](https://developers.cloudflare.com/durable-objects/platform/pricing/). The first deployment adds the SQLite class via the `v1` migration. Keep the existing D1 and KV bindings. `npm test` uses local workerd and a mock GitHub provider; it does not enforce production CPU quotas.
 
 There's no URL to configure: every token is bound to the address the request came in on (`https://mcp-memory.<subdomain>.workers.dev/mcp` once deployed, `http://localhost:8787/mcp` under `npm run dev`). `wrangler.jsonc` holds no database or namespace ids, because the first deploy creates both.
 
@@ -139,4 +142,4 @@ Semantic recall adds one product, Workers AI, which on the Free plan fails at it
 
 - **Workers AI:** one embedding call per save and per recall, a fraction of a neuron each against 10,000 free a day.
 - **D1 rows read (5 million a day):** measured on Cloudflare's local D1 engine, a recall read about 850 rows with 185 notes. With 5,000 notes it read a median of about 8,600 and at worst about 38,000, because a common query word matches many notes. A save read about 10,000 rows at 5,000 notes, half of them the active-note count.
-- **CPU (10 ms a request):** scoring 1,000 vectors and ranking 1,500 keyword matches took about 4 ms in Node. This has not been measured inside a deployed Worker; check CPU time in the Worker's logs before relying on the Free plan with a large store.
+- **CPU (10 ms an HTTP request):** the HTTP Worker only authenticates and forwards; tools run in the `Memory` Durable Object, outside that budget. Scoring 1,000 vectors and ranking 1,500 keyword matches took about 4 ms in Node. Check CPU time in the Worker's logs when the store grows large.
