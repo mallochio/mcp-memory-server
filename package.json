@@ -1,12 +1,14 @@
 {
   "name": "mcp-memory",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Stateless MCP memory server on Cloudflare Workers + D1",
   "scripts": {
-    "dev": "wrangler d1 migrations apply mcp-memory --local -y && wrangler dev",
-    "deploy": "wrangler deploy && wrangler d1 migrations apply mcp-memory --remote -y",
+    "dev": "wrangler d1 migrations apply mcp-memory --local -y && wrangler dev --local",
+    "deploy": "wrangler d1 migrations apply mcp-memory --remote -y && wrangler deploy",
+    "deploy:first": "wrangler deploy && wrangler d1 migrations apply mcp-memory --remote -y",
     "typecheck": "tsc",
-    "test": "vitest run",
+    "test": "vitest run --dir test",
+    "eval": "vitest run --dir eval",
     "types": "wrangler types",
     "lint": "biome lint --error-on-warnings"
   },

@@ -12,6 +12,11 @@ typecheck:
 test:
     npm test
 
+# Report how well recall finds the right note and how often it returns nothing for an absent topic.
+# Not part of `check`: it prints numbers for tuning src/rank.ts and asserts nothing.
+eval:
+    npm run eval
+
 # Use the committed hooks in .githooks. Run once per clone.
 install-hooks:
     git config core.hooksPath .githooks
