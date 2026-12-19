@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -8,12 +8,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 /** A tiny D1-shaped adapter over Node's SQLite, used only by tests. */
 export function createTestDb() {
     const sqlite = new DatabaseSync(':memory:');
-    for (const file of [
-        '0001_create_notes.sql',
-        '0002_add_created_with.sql',
-        '0003_add_project_and_tags.sql',
-        '0004_personal_scope_and_replacements.sql'
-    ]) {
+    for (const file of readdirSync(join(root, 'migrations')).sort()) {
         sqlite.exec(readFileSync(join(root, 'migrations', file), 'utf8'));
     }
 

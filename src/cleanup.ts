@@ -1,6 +1,8 @@
 /**
- * A read-only cleanup report: exact duplicates, near-duplicates, and likely secrets among active notes.
- * It never writes, merges, or deletes; a person reviews the report and forgets notes one by one.
+ * A read-only cleanup report: exact duplicates, near-duplicates, likely secrets, and notes nobody has
+ * used for a long time, among active notes. It never writes, merges, or deletes; a person reviews the
+ * report and forgets notes one by one. Nothing is forgotten on a timer: research on agent memory
+ * finds that automatic eviction destroys evidence that is needed later.
  */
 
 import { normalizeProject, parseScopeFilter, type ScopeFilter, scopeCondition } from './notes';
@@ -11,11 +13,24 @@ const MAX_ITEMS = 50;
 const NEAR_THRESHOLD = 0.8;
 /** Words in more notes than this don't start comparisons, so common words don't make it quadratic. */
 const MAX_POSTINGS = 200;
+/** A note is unused when it is at least this old and recall and get have not returned it since. */
+const UNUSED_AFTER_DAYS = 90;
+const DAY_MS = 86_400_000;
 const NEGATION = /\b(?:not|never|no|none|without|avoid|don't|doesn't|didn't|isn't|aren't|won't|can't|cannot|shouldn't|stop)\b/gi;
 
 export interface CleanupInput {
     scope?: string;
     project?: string;
+}
+
+interface UnusedNote {
+    id: number;
+    project: string;
+    topic?: string; // omitted when the topic itself looks like a secret
+    /** The day it was saved. */
+    date: string;
+    /** How many times recall returned it or get read it, ever. */
+    uses: number;
 }
 
 interface Scanned {
@@ -35,6 +50,8 @@ export interface CleanupReport {
     exact_duplicates: { total: number; groups: { ids: number[]; projects: string[]; topic?: string }[] };
     near_duplicates: { total: number; pairs: { ids: [number, number]; similarity: number; possible_conflict: boolean }[] };
     likely_secrets: { total: number; notes: { id: number; project: string; kinds: string[]; fields: string[] }[] };
+    /** Oldest first. Usage has been counted since migration 0005, so older reads are not included. */
+    unused: { total: number; days: number; notes: UnusedNote[] };
 }
 
 async function sha256(text: string): Promise<string> {
@@ -60,10 +77,19 @@ interface Row {
     source: string;
     scope: string;
     supersedes: number | null;
+    created_at: string;
+    uses: number;
+    last_used_at: string | null;
 }
 
 type SecretFinding = CleanupReport['likely_secrets']['notes'][number];
 type NearPair = CleanupReport['near_duplicates']['pairs'][number];
+
+function unusedNote(row: Row, topic: string | undefined, now: Date): UnusedNote | undefined {
+    const cutoff = new Date(now.getTime() - UNUSED_AFTER_DAYS * DAY_MS).toISOString();
+    if (row.created_at > cutoff || (row.last_used_at ?? '') > cutoff) return undefined;
+    return { id: row.id, project: row.project, ...(topic != null ? { topic } : {}), date: row.created_at.slice(0, 10), uses: row.uses };
+}
 
 async function scanRow(row: Row): Promise<{ note: Scanned; secret?: SecretFinding }> {
     const fields = Object.entries({ topic: row.topic, text: row.text, project: row.project, tags: row.tags, source: row.source });
@@ -89,9 +115,10 @@ async function scanRow(row: Row): Promise<{ note: Scanned; secret?: SecretFindin
 }
 
 /** Every active note in scope, read in id order a page at a time. */
-async function scanNotes(db: D1Database, scope: ScopeFilter, project: string) {
+async function scanNotes(db: D1Database, scope: ScopeFilter, project: string, now: Date) {
     const scanned: Scanned[] = [];
     const secrets: SecretFinding[] = [];
+    const unused: UnusedNote[] = [];
     for (let after = 0; ; ) {
         const binds: unknown[] = [after];
         const conditions = ['n.id > ?1', 'n.deleted_at IS NULL', scopeCondition(scope)];
@@ -102,8 +129,10 @@ async function scanNotes(db: D1Database, scope: ScopeFilter, project: string) {
         binds.push(PAGE);
         const { results } = await db
             .prepare(
-                `SELECT n.id, n.topic, n.text, n.project, n.tags, n.source, n.scope, n.supersedes
-                 FROM notes AS n WHERE ${conditions.join(' AND ')} ORDER BY n.id LIMIT ?${binds.length}`
+                `SELECT n.id, n.topic, n.text, n.project, n.tags, n.source, n.scope, n.supersedes, n.created_at,
+                     coalesce(u.uses, 0) AS uses, u.last_used_at
+                 FROM notes AS n LEFT JOIN note_usage AS u ON u.note_id = n.id
+                 WHERE ${conditions.join(' AND ')} ORDER BY n.id LIMIT ?${binds.length}`
             )
             .bind(...binds)
             .all<Row>();
@@ -111,8 +140,10 @@ async function scanNotes(db: D1Database, scope: ScopeFilter, project: string) {
             const { note, secret } = await scanRow(row);
             scanned.push(note);
             if (secret) secrets.push(secret);
+            const stale = unusedNote(row, note.topic, now);
+            if (stale) unused.push(stale);
         }
-        if (results.length < PAGE) return { scanned, secrets };
+        if (results.length < PAGE) return { scanned, secrets, unused };
         after = results[results.length - 1]!.id;
     }
 }
@@ -156,9 +187,9 @@ function findNearDuplicates(scanned: Scanned[]): NearPair[] {
     return pairs.sort((a, b) => b.similarity - a.similarity || a.ids[0] - b.ids[0]);
 }
 
-export async function cleanupReport(db: D1Database, input: CleanupInput): Promise<CleanupReport> {
+export async function cleanupReport(db: D1Database, input: CleanupInput, now: Date = new Date()): Promise<CleanupReport> {
     const project = normalizeProject(input.project);
-    const { scanned, secrets } = await scanNotes(db, parseScopeFilter(input.scope, project), project);
+    const { scanned, secrets, unused } = await scanNotes(db, parseScopeFilter(input.scope, project), project, now);
 
     // Exact duplicates: the same text, ignoring whitespace, within one scope.
     const byHash = new Map<string, Scanned[]>();
@@ -182,7 +213,8 @@ export async function cleanupReport(db: D1Database, input: CleanupInput): Promis
             }))
         },
         near_duplicates: { total: pairs.length, pairs: pairs.slice(0, MAX_ITEMS) },
-        likely_secrets: { total: secrets.length, notes: secrets.slice(0, MAX_ITEMS) }
+        likely_secrets: { total: secrets.length, notes: secrets.slice(0, MAX_ITEMS) },
+        unused: { total: unused.length, days: UNUSED_AFTER_DAYS, notes: unused.slice(0, MAX_ITEMS) }
     };
 }
 
@@ -198,6 +230,10 @@ export function formatCleanupReport(report: CleanupReport): string {
     }
     lines.push(`\nLikely secrets: ${report.likely_secrets.total} notes. Values are not shown.`);
     for (const note of report.likely_secrets.notes) lines.push(`- ${note.id}: ${note.kinds.join(', ')} in ${note.fields.join(', ')}`);
+    lines.push(`\nUnused for ${report.unused.days} days or more: ${report.unused.total} notes, oldest first. A note can be unused and still true.`);
+    for (const note of report.unused.notes) {
+        lines.push(`- ${note.id}${note.topic ? ` (${note.topic})` : ''}${note.project ? ` [${note.project}]` : ''}: saved ${note.date}, used ${note.uses} times`);
+    }
     lines.push('\nReview with get before acting. Ask the user before forgetting any note.');
     return lines.join('\n');
 }

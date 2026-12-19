@@ -13,6 +13,9 @@
       "migrations_dir": "migrations"
     }
   ],
+  // Workers AI embeds notes and queries for the semantic half of recall. On the Free plan a call
+  // past the daily allocation fails instead of billing, and recall falls back to keyword search.
+  "ai": { "binding": "AI" },
   "kv_namespaces": [
     {
       // OAuth clients, grants and tokens (@cloudflare/workers-oauth-provider).
