@@ -77,6 +77,11 @@ it('carries the signed-in viewer through the Durable Object into D1 without an M
         const body = await response.text();
         return JSON.parse(body.match(/^data: (.+)$/m)?.[1] ?? body).result;
     };
+    const { serverInfo } = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'fixture', version: '1' } });
+    expect(serverInfo.icons).toEqual([
+        { src: `${origin}/icon-512.png`, mimeType: 'image/png', sizes: ['512x512'] },
+        { src: `${origin}/icon-64.png`, mimeType: 'image/png', sizes: ['64x64'] }
+    ]);
     expect((await rpc('tools/list', {})).tools).toHaveLength(8);
     const call = async (name: string, args: object) => (await rpc('tools/call', { name, arguments: args })).structuredContent;
     const { id } = await call('remember', { topic: 'test', text: 'apples', kind: 'state' });

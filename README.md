@@ -57,6 +57,7 @@ The GitHub token is used once to read the user's login and ID and is not stored.
 | `OAUTH_KV` | KV binding | OAuth state, clients, grants and tokens |
 | `DB` | D1 binding | The notes, their embeddings, and usage counts |
 | `AI` | Workers AI binding | Embeds notes and queries with `@cf/baai/bge-small-en-v1.5` |
+| `assets` | Static assets (`public/`) | The server icons (`icon-512.png`, `icon-64.png`), served without sign-in and listed in `icons` of the initialize response |
 | `MEMORY` | SQLite-backed Durable Object | Runs the MCP SDK and note operations after authentication, one object per GitHub ID. No notes or sessions are stored in the object. |
 
 The HTTP Worker checks OAuth, the GitHub allowlist and Origin before dispatching to `Memory`. This keeps SDK setup, cleanup scans and vector scoring out of the [Free HTTP CPU budget](https://developers.cloudflare.com/workers/platform/limits/). Each accepted MCP request also uses the account's [Durable Object allowance](https://developers.cloudflare.com/durable-objects/platform/pricing/). The first deployment adds the SQLite class via the `v1` migration. Keep the existing D1 and KV bindings. `npm test` uses local workerd and a mock GitHub provider; it does not enforce production CPU quotas.

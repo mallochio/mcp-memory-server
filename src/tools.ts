@@ -33,6 +33,8 @@ export const VERSION = '1.3.0';
 
 /** What the tools need from the Worker around them. */
 export interface Runtime {
+    /** The address clients reach this server at, such as https://mcp-memory.<subdomain>.workers.dev. Icon URLs are built from it. */
+    origin: string;
     /** The embedding model. Without it recall is keyword search only. */
     embed?: Embed;
     /** Run bookkeeping after the response has been sent, so it never slows or fails a read. */
@@ -113,7 +115,9 @@ function missMessage(result: RecallResult): string | undefined {
 const notFound = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
 
 export function buildServer(db: D1Database, viewer: Viewer, runtime: Runtime): McpServer {
-    const server = new McpServer({ name: 'mcp-memory', version: VERSION }, { instructions: INSTRUCTIONS });
+    // Clients show the icons next to the server's name. They are static assets, served without sign-in.
+    const icons = [512, 64].map(size => ({ src: `${runtime.origin}/icon-${size}.png`, mimeType: 'image/png', sizes: [`${size}x${size}`] }));
+    const server = new McpServer({ name: 'mcp-memory', version: VERSION, icons }, { instructions: INSTRUCTIONS });
     const used = (ids: number[]) => runtime.defer(recordUse(db, ids));
 
     /**

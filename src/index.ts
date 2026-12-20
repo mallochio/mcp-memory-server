@@ -71,6 +71,7 @@ export class Memory extends DurableObject<Env> {
         const limited = await limitRequestBody(request);
         if (limited instanceof Response) return limited;
         const runtime: Runtime = {
+            origin: new URL(request.url).origin,
             embed,
             // Usage counts are bookkeeping: a failure is logged and never reaches the caller.
             defer: work =>

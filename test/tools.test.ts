@@ -17,7 +17,7 @@ interface ToolResult {
 function connect() {
     const db = createTestDb() as unknown as D1Database;
     const deferred: Promise<unknown>[] = [];
-    const handler = createMcpHandler(() => buildServer(db, viewer, { embed: fakeEmbed, defer: work => void deferred.push(work) }), { legacy: 'stateless' });
+    const handler = createMcpHandler(() => buildServer(db, viewer, { origin: 'https://memory.example', embed: fakeEmbed, defer: work => void deferred.push(work) }), { legacy: 'stateless' });
     let nextId = 1;
     async function call(name: string, args: Record<string, unknown>): Promise<ToolResult> {
         const response = await handler.fetch(

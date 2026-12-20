@@ -5,6 +5,8 @@
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
   "observability": { "enabled": true },
+  // The server icons (public/icon-*.png), served without sign-in so clients can fetch them for the `icons` in serverInfo.
+  "assets": { "directory": "public" },
   "durable_objects": { "bindings": [{ "name": "MEMORY", "class_name": "Memory" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Memory"] }],
   "d1_databases": [
