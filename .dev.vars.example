@@ -2,3 +2,7 @@
 GITHUB_CLIENT_ID=<client id of your local GitHub OAuth app>
 GITHUB_CLIENT_SECRET=<client secret of your local GitHub OAuth app>
 ALLOWED_GITHUB_IDS=<your numeric GitHub user ID>
+# The OpenCode Go key for Jev (decision gate and weekly sweep). Without it they fail open and log why.
+OPENCODE_GO_API_KEY=<your OpenCode Go key>
+# "log-only" (default) records the gate's verdicts; "enforce" refuses the writes it would stop.
+MEMORY_GATE_MODE=log-only

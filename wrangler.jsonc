@@ -28,6 +28,8 @@
       "binding": "OAUTH_KV"
     }
   ],
+  // Weekly dry-run sweep of the notes (src/sweep.ts), Mondays 04:00 UTC. It only writes a report.
+  "triggers": { "crons": ["0 4 * * 1"] },
   "vars": {
     // Comma-separated hostnames whose browser Origin may call /mcp (port-agnostic).
     // Requests with no Origin header (non-browser MCP clients) are always allowed.
@@ -35,8 +37,13 @@
     // Comma-separated numeric GitHub user IDs allowed to sign in. Empty lets nobody in. Find yours as
     // "id" at https://api.github.com/users/<your-login>; anyone refused sees theirs on the refusal page.
     // It's checked again on every request, so removing an ID and redeploying shuts it out.
-    "ALLOWED_GITHUB_IDS": "9208406"
+    "ALLOWED_GITHUB_IDS": "9208406",
+    // "log-only" records the decision gate's verdict and Jev's probabilities and writes as normal;
+    // "enforce" refuses the writes the gate would stop (thresholds: src/gate-config.ts).
+    "MEMORY_GATE_MODE": "log-only"
   }
   // Secrets GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET aren't listed here, so the first deploy can
   // run before the GitHub OAuth app exists. Set them with `npx wrangler secret put` once it does.
+  // The same goes for OPENCODE_GO_API_KEY, the OpenCode Go key the gate and sweep call Jev with.
+  // Without it they fail open (writes go ahead) and log why.
 }

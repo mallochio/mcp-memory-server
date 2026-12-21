@@ -1,8 +1,11 @@
 import { DurableObject, env } from 'cloudflare:workers';
 import OAuthProvider from '@cloudflare/workers-oauth-provider';
 import { createMcpHandler, originValidationResponse } from '@modelcontextprotocol/server';
+import { gateMode } from './gate-config';
 import { type AuthEnv, githubHandler, isAllowedId, type Props } from './github-auth';
+import { createJev } from './jev';
 import type { Viewer } from './notes';
+import { runSweep } from './sweep';
 import { buildServer, type Runtime } from './tools';
 import { EMBEDDING_MODEL, type Embed } from './vectors';
 
@@ -73,6 +76,8 @@ export class Memory extends DurableObject<Env> {
         const runtime: Runtime = {
             origin: new URL(request.url).origin,
             embed,
+            // Log-only unless MEMORY_GATE_MODE is "enforce". Without the key the gate fails open and logs it.
+            gate: { jev: createJev(this.env.OPENCODE_GO_API_KEY), mode: gateMode(this.env.MEMORY_GATE_MODE) },
             // Usage counts are bookkeeping: a failure is logged and never reaches the caller.
             defer: work =>
                 this.ctx.waitUntil(
@@ -83,6 +88,11 @@ export class Memory extends DurableObject<Env> {
         // 2025-era clients are served by the SDK's stateless fallback (no session id; GET/DELETE answer 405).
         const mcp = createMcpHandler(() => buildServer(this.env.DB, viewer, runtime), { legacy: 'stateless' });
         return mcp.fetch(limited);
+    }
+
+    /** The weekly dry-run sweep. It runs here, not in the cron handler, to get a Durable Object's CPU budget instead of the Free plan's 10 ms. */
+    sweep() {
+        return runSweep(this.env.DB, createJev(this.env.OPENCODE_GO_API_KEY));
     }
 }
 
@@ -110,5 +120,14 @@ function providerFor(resource: string): OAuthProvider<AuthEnv> {
 export default {
     fetch(request: Request, env: AuthEnv, ctx: ExecutionContext): Promise<Response> {
         return providerFor(new URL('/mcp', request.url).href).fetch(request, env, ctx);
+    },
+
+    /** The weekly cron trigger in wrangler.jsonc. A failure is logged and the next week runs as usual. */
+    async scheduled(_controller: ScheduledController, env: AuthEnv, ctx: ExecutionContext): Promise<void> {
+        ctx.waitUntil(
+            env.MEMORY.getByName('sweep')
+                .sweep()
+                .catch(error => console.error(JSON.stringify({ event: 'memory_sweep_failed', error: String(error) })))
+        );
     }
 };

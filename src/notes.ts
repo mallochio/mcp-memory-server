@@ -305,7 +305,21 @@ function isUniqueReplacementError(error: unknown): boolean {
     return error instanceof Error && error.message.includes('UNIQUE constraint failed: notes.supersedes');
 }
 
-export async function rememberNote(db: D1Database, viewer: Viewer, input: RememberInput): Promise<Note> {
+/** A remember request after validation: every field normalized, nothing written yet. */
+export interface ParsedRemember {
+    topic: string;
+    text: string;
+    project: string;
+    tags: string[];
+    scope: Scope;
+    kind: Kind;
+    decidedOn: string | null;
+    source: string;
+    supersedes: number | null;
+}
+
+/** Validate a remember request, secret guard included, so nothing unsafe reaches Jev or D1. */
+export function parseRemember(input: RememberInput): ParsedRemember {
     const topic = requireText(input.topic, 'topic', MAX_TOPIC);
     const text = requireText(input.text, 'text', MAX_TEXT);
     const project = normalizeProject(input.project);
@@ -322,6 +336,15 @@ export async function rememberNote(db: D1Database, viewer: Viewer, input: Rememb
     if (secrets.length) {
         throw new UserError(`This looks like a secret (${secrets.join(', ')}). Do not save passwords, keys, tokens, or card numbers in memory.`);
     }
+    return { topic, text, project, tags, scope, kind, decidedOn, source, supersedes };
+}
+
+export async function rememberNote(db: D1Database, viewer: Viewer, input: RememberInput): Promise<Note> {
+    return insertNote(db, viewer, parseRemember(input));
+}
+
+export async function insertNote(db: D1Database, viewer: Viewer, parsed: ParsedRemember): Promise<Note> {
+    const { topic, text, project, tags, scope, kind, decidedOn, source, supersedes } = parsed;
 
     await checkActiveCap(db, 'saving');
 

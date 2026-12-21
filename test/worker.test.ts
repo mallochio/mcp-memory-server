@@ -82,7 +82,7 @@ it('carries the signed-in viewer through the Durable Object into D1 without an M
         { src: `${origin}/icon-512.png`, mimeType: 'image/png', sizes: ['512x512'] },
         { src: `${origin}/icon-64.png`, mimeType: 'image/png', sizes: ['64x64'] }
     ]);
-    expect((await rpc('tools/list', {})).tools).toHaveLength(8);
+    expect((await rpc('tools/list', {})).tools).toHaveLength(9);
     const call = async (name: string, args: object) => (await rpc('tools/call', { name, arguments: args })).structuredContent;
     const { id } = await call('remember', { topic: 'test', text: 'apples', kind: 'state' });
     expect((await call('get', { id })).note).toMatchObject({ created_by: 'alice', created_with: 'fixture', text: 'apples' });
@@ -91,4 +91,13 @@ it('carries the signed-in viewer through the Durable Object into D1 without an M
     await call('forget', { id });
     expect((await call('list', {})).notes).toEqual([]);
     expect((await call('restore', { id })).id).toBe(id);
+
+    // The cron trigger runs the dry-run sweep in the Durable Object and leaves a report. With no
+    // OpenCode Go key in this Worker the sweep cannot ask Jev, which it records as a failure.
+    const cron = await (await mf.getWorker()).scheduled({ cron: '0 4 * * 1' });
+    expect(cron.outcome).toBe('ok');
+    const reports = await db.prepare('SELECT summary, report FROM sweep_reports').all<{ summary: string; report: string }>();
+    expect(reports.results).toHaveLength(1);
+    expect(reports.results[0]!.report).toMatch(/DRY RUN[\s\S]*OPENCODE_GO_API_KEY is not set/);
+    expect((await call('sweep_report', {})).report).toBe(reports.results[0]!.report);
 });

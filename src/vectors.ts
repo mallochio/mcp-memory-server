@@ -27,7 +27,8 @@ interface Embeddable {
     text: string;
 }
 
-const embeddingText = (note: Embeddable) => `${note.topic}. ${note.text}`.slice(0, MAX_EMBEDDED_CHARS);
+/** What the model reads of a note: its topic and the start of its text. */
+export const embeddingText = (note: Pick<Embeddable, 'topic' | 'text'>) => `${note.topic}. ${note.text}`.slice(0, MAX_EMBEDDED_CHARS);
 
 /** The vectors, or null when there is no model or it failed: the caller then uses keywords only. */
 export async function tryEmbed(embed: Embed | undefined, texts: string[]): Promise<number[][] | null> {
@@ -48,6 +49,15 @@ export function encodeVector(vector: number[]): string {
     let bytes = '';
     for (const value of vector) bytes += String.fromCharCode(Math.round((value / peak) * 127) & 0xff);
     return btoa(bytes);
+}
+
+/** The signed-byte components of a stored vector. Not unit length; similarityTo and cosine similarity do not need it. */
+export function decodeVector(encoded: string): number[] {
+    const bytes = atob(encoded);
+    return Array.from(bytes, (_, i) => {
+        const code = bytes.charCodeAt(i);
+        return code > 127 ? code - 256 : code;
+    });
 }
 
 /**
@@ -76,10 +86,11 @@ export function similarityTo(query: number[]): (encoded: string) => number {
  * Embed a note that was just saved and store its vector, together with up to BACKFILL_PER_SAVE
  * older notes that have none for the current model. Only the newest MAX_VECTORS notes are looked
  * at: recall scores no others, and the bound keeps a save from reading the whole table. Returns
- * the new note's vector, or null when embedding is unavailable.
+ * the new note's vector, or null when embedding is unavailable. A caller that already embedded
+ * the note, as the decision gate does before saving, passes `known` to spare a second model call.
  */
-export async function embedNote(db: D1Database, embed: Embed | undefined, note: Embeddable): Promise<number[] | null> {
-    if (!embed) return null;
+export async function embedNote(db: D1Database, embed: Embed | undefined, note: Embeddable, known?: number[] | null): Promise<number[] | null> {
+    if (!embed && !known) return null;
     const { results: missing } = await db
         .prepare(
             `SELECT n.id, n.topic, n.text
@@ -91,15 +102,20 @@ export async function embedNote(db: D1Database, embed: Embed | undefined, note: 
         )
         .bind(EMBEDDING_MODEL, note.id, BACKFILL_PER_SAVE)
         .all<Embeddable>();
-    const notes = [note, ...missing];
-    const vectors = await tryEmbed(embed, notes.map(embeddingText));
-    if (!vectors) return null;
+    const toEmbed = known ? missing : [note, ...missing];
+    const embedded = await tryEmbed(embed, toEmbed.map(embeddingText));
+    const vectors = new Map<number, number[]>();
+    if (known) vectors.set(note.id, known);
+    toEmbed.forEach((item, index) => {
+        if (embedded) vectors.set(item.id, embedded[index]!);
+    });
+    if (!vectors.size) return null;
     await db
         .prepare(
             `INSERT OR REPLACE INTO note_vectors (note_id, model, vector)
              SELECT json_extract(value, '$.id'), ?2, json_extract(value, '$.vector') FROM json_each(?1)`
         )
-        .bind(JSON.stringify(notes.map((item, index) => ({ id: item.id, vector: encodeVector(vectors[index]!) }))), EMBEDDING_MODEL)
+        .bind(JSON.stringify([...vectors].map(([id, vector]) => ({ id, vector: encodeVector(vector) }))), EMBEDDING_MODEL)
         .run();
-    return vectors[0]!;
+    return vectors.get(note.id) ?? null;
 }

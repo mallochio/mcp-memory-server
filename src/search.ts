@@ -47,7 +47,12 @@ export interface SearchOptions {
     embed?: Embed;
     now?: Date;
     tuning?: Tuning;
+    /** similarNotes returns at most this many notes. Defaults to MAX_SIMILAR. */
+    limit?: number;
 }
+
+/** What similarNotes needs to know about the note it looks around: a saved note, or one about to be saved with id 0. */
+export type SimilarProbe = Pick<Note, 'id' | 'topic' | 'project' | 'scope' | 'supersedes'>;
 
 export interface RecallResult {
     notes: NotePreview[];
@@ -233,11 +238,12 @@ export async function recallNotes(db: D1Database, input: RecallInput, options: S
 }
 
 /**
- * Up to three existing notes close to `note`, which was just saved, so its author can replace one
- * instead of leaving two notes that say nearly the same thing. With the note's embedding, close
+ * Up to three existing notes close to `note`, which was just saved (or, for the decision gate,
+ * is about to be), so its author can replace one instead of leaving two notes that say nearly
+ * the same thing. With the note's embedding, close
  * means similar text; without one, a note containing most of the new topic's words.
  */
-export async function similarNotes(db: D1Database, note: Note, vector: number[] | null, options: SearchOptions = {}): Promise<SimilarNote[]> {
+export async function similarNotes(db: D1Database, note: SimilarProbe, vector: number[] | null, options: SearchOptions = {}): Promise<SimilarNote[]> {
     const tuning = options.tuning ?? TUNING;
     const filter: Filter = {
         scope: note.scope === 'personal' || note.project === 'personal' ? 'personal' : 'shared',
@@ -262,7 +268,7 @@ export async function similarNotes(db: D1Database, note: Note, vector: number[] 
             .filter(match => (match.coverage ?? 0) >= tuning.similarCoverage)
             .map(match => match.id);
     }
-    ids = ids.slice(0, MAX_SIMILAR);
+    ids = ids.slice(0, options.limit ?? MAX_SIMILAR);
     if (!ids.length) return [];
     const { results } = await db
         .prepare(

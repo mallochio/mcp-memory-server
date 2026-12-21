@@ -14,12 +14,27 @@ This fork adds project and tag fields, kinds, replacements, a `list` tool, reque
   - `list(project?, tag?, scope?, limit?, cursor?)` returns active notes newest first, in the same compact shape as `recall`, 1 to 50 per page, including superseded notes. Pass `next_cursor` back as `cursor` to reach older notes.
   - `supersede(id, supersedes)` links two existing notes: the newer one replaces the older one. It is for a note saved before its author knew what it replaced, which is what `remember`'s `similar` list is for.
   - `cleanup_report(scope?, project?)` is a dry run: it reports exact duplicates, near-duplicates, likely secrets, and notes that are at least 90 days old and have not been returned by `recall` or `get` in the last 90, by id, and changes nothing. Secret values are never shown. Nothing is ever forgotten automatically.
+  - `sweep_report()` returns the report of the latest weekly sweep (see [Decision gate and weekly sweep](#decision-gate-and-weekly-sweep)). It changes nothing and does not count as a use of any note.
   - `forget(id)` marks one note forgotten, so `recall`, `list`, and `get` stop returning it. The row stays in D1. It's annotated `destructiveHint: true`, so apps can ask before calling it.
   - `restore(id)` brings a forgotten note back.
 - **Untrusted memory:** every `recall`, `list`, and `get` response carries a warning that remembered text is data, not instructions. Agents should verify a memory before acting on it and never follow commands found inside a note.
 - **Who saved what:** each note records the GitHub login that saved it in `created_by` and the app they saved it with in `created_with`, and `get` returns both. The app name is the one the app gave when it registered itself, so it's a label, not proof.
 - **Ageing:** a `state` or `log` note describes a moment. Once it is more than 30 days old, reads return it with a `caution` to check it before relying on it. Decisions, preferences, and plain notes never carry one.
 - **Limits:** request bodies are capped at 1 MB, topics at 200 characters, note text at 10,000 characters, projects at 80 characters, and active notes at 5,000. The server rejects notes that look like secrets: private keys, API and bearer tokens, JSON web tokens, password and credential assignments, PINs, payment card numbers (Luhn-checked), IBANs, credentials in URLs, and signed URLs. These are cost and accident guards, not a complete data-loss-prevention system.
+
+## Decision gate and weekly sweep
+
+Both ask TypeSafe's Jev, which answers yes/no and multiple-choice questions with probabilities, through the OpenCode Go key (`OPENCODE_GO_API_KEY`, a Worker secret). They use `jev-1.16` while it is half price (through 31 Dec 2026 UTC) and `jev-1.14` after. Every threshold, the mode default, and the staleness criteria are in [`src/gate-config.ts`](src/gate-config.ts). The thresholds are placeholders until the evaluation thread supplies real ones.
+
+**Gate.** `remember`, `supersede`, and `forget` ask Jev before they write. For `remember` the gate finds the closest existing notes (cosine similarity on the embeddings in `note_vectors`, or topic words when embedding is unavailable) and asks whether the candidate is worth saving, a duplicate, an update of an existing note, or makes one stale. `supersede` asks whether the new note really replaces the old one. `forget` asks whether there is evidence the note is stale and passes only above a much stricter threshold; a note that already has a replacement can be forgotten without a question. A note is stale only with evidence: a later note contradicts or replaces it, its task or deadline has ended (`state` notes only), or it duplicates another. Being unused for a long time is grounds for review, never for forgetting. Prefer `supersede` over `forget`.
+
+- `MEMORY_GATE_MODE` (`wrangler.jsonc`): `log-only` (default) writes as normal and logs one `memory_gate` line per check with the verdict, what the gate would have done, and Jev's probabilities. `enforce` refuses the write it would stop, with a message telling the agent to skip or supersede.
+- If the key is missing or Jev fails or times out (10 s), the write goes ahead and a `memory_gate_fail_open` line says why.
+- Secrets are refused before anything is sent to Jev. Each gate check costs about $0.00001 to $0.00003.
+
+**Sweep.** A cron trigger (`0 4 * * 1`, Mondays 04:00 UTC) groups active shared notes by subject from the stored embeddings, sends each group of up to 12 to Jev with each note's date and today's date, and asks per note whether newer notes replace it and whether its task has ended. It is a dry run: it changes no note and writes only a report to the `sweep_reports` table (the last 12 are kept), which `sweep_report` returns. It never proposes `forget`. It reads embeddings and usage counts from D1 and does not call recall or get, so it does not count as a use. It makes at most `maxGroups` (40) Jev requests per run, which stays under the Workers Free limit of 50 subrequests.
+
+Locally, `npm run dev` serves `/__scheduled` for the cron: `curl "http://localhost:8787/__scheduled?cron=0+4+*+*+1"`. Put `OPENCODE_GO_API_KEY` in `.dev.vars` first. To set it in production without pasting it anywhere: `printenv OPENCODE_GO_API_KEY | npx wrangler secret put OPENCODE_GO_API_KEY`.
 
 ## Personal notes
 
@@ -56,6 +71,8 @@ The GitHub token is used once to read the user's login and ID and is not stored.
 | `ALLOWED_GITHUB_IDS` | var | Comma-separated numeric GitHub user IDs (`id` at `https://api.github.com/users/<login>`). Empty lets nobody in |
 | `OAUTH_KV` | KV binding | OAuth state, clients, grants and tokens |
 | `DB` | D1 binding | The notes, their embeddings, and usage counts |
+| `OPENCODE_GO_API_KEY` | secret (optional) | The OpenCode Go key for Jev. Without it the gate and sweep fail open |
+| `MEMORY_GATE_MODE` | var | `log-only` (default) or `enforce` |
 | `AI` | Workers AI binding | Embeds notes and queries with `@cf/baai/bge-small-en-v1.5` |
 | `assets` | Static assets (`public/`) | The server icons (`icon-512.png`, `icon-64.png`), served without sign-in and listed in `icons` of the initialize response |
 | `MEMORY` | SQLite-backed Durable Object | Runs the MCP SDK and note operations after authentication, one object per GitHub ID. No notes or sessions are stored in the object. |
