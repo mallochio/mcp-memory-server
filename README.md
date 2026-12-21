@@ -2,7 +2,7 @@
 
 A stateless MCP server on Cloudflare Workers that stores notes in D1. Built with the MCP TypeScript SDK v2 (`@modelcontextprotocol/server`) and zod v4.
 
-This fork adds project and tag fields, kinds, replacements, a `list` tool, request and storage limits, a secret guard, and a warning that remembered text is untrusted data. It is designed for one owner's lite memory setup on the Workers Free plan: keyword search plus one small embedding per note, kept in D1. There is no vector database, and no model reads or rewrites a note.
+This fork adds project and tag fields, kinds, replacements, a `list` tool, request and storage limits, a secret guard, and a warning that remembered text is untrusted data. It is designed for one owner's lite memory setup on the Workers Free plan: keyword search plus one small embedding per note, kept in D1. Jev reads notes for the gate and sweep but never rewrites their text.
 
 - **Endpoint:** `POST /mcp` (Streamable HTTP). Each request gets a fresh server and no session is kept. It serves 2026-07-28 clients and, through the SDK's stateless fallback, 2025-era clients. `GET`/`DELETE /mcp` return 405, and other paths return 404.
 - **Sign-in:** `/mcp` needs an OAuth access token. The Worker is its own OAuth authorization server ([`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider)) and signs people in with GitHub, following Cloudflare's `remote-mcp-github-oauth` template. Only the numeric GitHub user IDs in `ALLOWED_GITHUB_IDS` get a token (IDs, because a login can be renamed and then registered by someone else). Anyone else sees "Access refused" at sign-in, with their user ID, so they can send it to you. The list is checked again on every `/mcp` request, so removing an ID and redeploying cuts off tokens already issued to it. Without a token, `/mcp` answers 401 with a `WWW-Authenticate` header pointing at `/.well-known/oauth-protected-resource/mcp`, which MCP clients follow on their own.
@@ -13,7 +13,7 @@ This fork adds project and tag fields, kinds, replacements, a `list` tool, reque
   - `get(id)` returns one active note's full text, tags, dates, source, who saved it, and replacement links.
   - `list(project?, tag?, scope?, limit?, cursor?)` returns active notes newest first, in the same compact shape as `recall`, 1 to 50 per page, including superseded notes. Pass `next_cursor` back as `cursor` to reach older notes.
   - `supersede(id, supersedes)` links two existing notes: the newer one replaces the older one. It is for a note saved before its author knew what it replaced, which is what `remember`'s `similar` list is for.
-  - `cleanup_report(scope?, project?)` is a dry run: it reports exact duplicates, near-duplicates, likely secrets, and notes that are at least 90 days old and have not been returned by `recall` or `get` in the last 90, by id, and changes nothing. Secret values are never shown. Nothing is ever forgotten automatically.
+  - `cleanup_report(scope?, project?)` is a dry run: it reports exact duplicates, near-duplicates, likely secrets, and notes that are at least 90 days old and have not been returned by `recall` or `get` in the last 90, by id, and changes nothing. Secret values are never shown.
   - `sweep_report()` returns the report of the latest weekly sweep (see [Decision gate and weekly sweep](#decision-gate-and-weekly-sweep)). It changes nothing and does not count as a use of any note.
   - `forget(id)` marks one note forgotten, so `recall`, `list`, and `get` stop returning it. The row stays in D1. It's annotated `destructiveHint: true`, so apps can ask before calling it.
   - `restore(id)` brings a forgotten note back.
@@ -32,7 +32,15 @@ Both ask TypeSafe's Jev, which answers yes/no and multiple-choice questions with
 - If the key is missing or Jev fails or times out (10 s), the write goes ahead and a `memory_gate_fail_open` line says why.
 - Secrets are refused before anything is sent to Jev. Each gate check costs about $0.00001 to $0.00003.
 
-**Sweep.** A cron trigger (`0 4 * * 1`, Mondays 04:00 UTC) groups active shared notes by subject from the stored embeddings, sends each group of up to 12 to Jev with each note's date, the time it was saved (`saved_at`) and today's date, and asks per note whether a note saved later replaces it and whether its task has ended. A note is proposed for review at P ≥ 0.40 (13 of 13 stale notes caught, 0 of 102 controls flagged in the evaluation); the report only proposes, and a person supersedes. It is a dry run: it changes no note and writes only a report to the `sweep_reports` table (the last 12 are kept), which `sweep_report` returns. It never proposes `forget`. It reads embeddings and usage counts from D1 and does not call recall or get, so it does not count as a use. It makes at most `maxGroups` (40) Jev requests per run, which stays under the Workers Free limit of 50 subrequests.
+**Sweep.** Mondays at 04:00 UTC (`0 4 * * 1`), Jev reviews up to 38 groups of up to 12 shared notes using stored embeddings. The 0.40 cutoff is for human review only. Usage and age never authorize changes. Set `MEMORY_SWEEP_MODE` to `preview` in `wrangler.jsonc` and redeploy to stop automatic changes without disabling reports or the normal write gate. Only `apply` enables changes.
+
+The sweep checks up to five pairs separately and changes at most three notes. Both endpoints must be current, unlinked, untruncated and in the same project, with increasing ids and save times. Jev must identify the newer note with probability and confidence ≥ 0.98, confirm the specific action at ≥ 0.99 and score the risk of losing current information ≤ 0.01. These are conservative policy limits, not measured accuracy.
+
+- Link a duplicate (≥ 0.95) or a fully replaced note (≥ 0.97 with explicit replacement language). The original stays readable.
+- Archive a temporary `state` only with P(ended) ≥ 0.99 and an explicit completion record. A deadline alone never qualifies. Archive sets `deleted_at` and preserves the row.
+- Leave partial, conflicting, or uncertain cases for review. Any failed or malformed Jev answer stops all changes. D1 rechecks the notes and commits changes and their report together. Reports stay in `sweep_reports`; the sweep never deletes rows or records usage.
+
+**Review and undo.** Read `sweep_report()` for applied actions, ids, scores, and proposals. Verify ids against the applied section before undoing a change. Use `restore(id)` for archives. For links, run [`undo-sweep.sql`](undo-sweep.sql) in the `mcp-memory` D1 console after replacing `?1`, `?2`, `?3` with the numeric report, older note and newer note ids respectively. It returns the newer id only if it removed the recorded link. If no row returns, inspect both notes rather than forcing a change. A previously acted-on older note is excluded from future automatic changes even after undo.
 
 Locally, `npm run dev` serves `/__scheduled` for the cron: `curl "http://localhost:8787/__scheduled?cron=0+4+*+*+1"`. Put `OPENCODE_GO_API_KEY` in `.dev.vars` first. To set it in production without pasting it anywhere: `printenv OPENCODE_GO_API_KEY | npx wrangler secret put OPENCODE_GO_API_KEY`.
 
@@ -71,7 +79,8 @@ The GitHub token is used once to read the user's login and ID and is not stored.
 | `ALLOWED_GITHUB_IDS` | var | Comma-separated numeric GitHub user IDs (`id` at `https://api.github.com/users/<login>`). Empty lets nobody in |
 | `OAUTH_KV` | KV binding | OAuth state, clients, grants and tokens |
 | `DB` | D1 binding | The notes, their embeddings, and usage counts |
-| `OPENCODE_GO_API_KEY` | secret (optional) | The OpenCode Go key for Jev. Without it the gate and sweep fail open |
+| `OPENCODE_GO_API_KEY` | secret (optional) | Without Jev the gate allows normal writes and the sweep changes no notes |
+| `MEMORY_SWEEP_MODE` | var | `apply` (as deployed) or `preview` |
 | `MEMORY_GATE_MODE` | var | `enforce` (as deployed) or `log-only` |
 | `AI` | Workers AI binding | Embeds notes and queries with `@cf/baai/bge-small-en-v1.5` |
 | `assets` | Static assets (`public/`) | The server icons (`icon-512.png`, `icon-64.png`), served without sign-in and listed in `icons` of the initialize response |

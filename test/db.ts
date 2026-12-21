@@ -34,5 +34,16 @@ export function createTestDb() {
         return bound;
     };
 
-    return { prepare };
+    async function batch(statements: ReturnType<typeof prepare>[]) {
+        sqlite.exec('BEGIN');
+        try {
+            const results = await Promise.all(statements.map(s => s.all()));
+            sqlite.exec('COMMIT');
+            return results;
+        } catch (error) {
+            sqlite.exec('ROLLBACK');
+            throw error;
+        }
+    }
+    return { prepare, batch };
 }

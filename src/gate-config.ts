@@ -85,20 +85,22 @@ export const SWEEP = {
      * Safety cap on Jev requests per sweep. The Workers Free plan allows 50 subrequests per
      * invocation, and a sweep makes a few D1 calls besides the Jev ones.
      */
-    maxGroups: 40,
+    maxGroups: 38,
     /** How many Jev requests run at once. */
     concurrency: 3,
     /** Ask the group-level "which note is most out of date" question. Logged as corroboration, never decisive. */
     useScreen: true,
     /** Criterion 4: notes unused this long are listed for review, never acted on. */
     unusedAfterDays: 90,
-    /** How many sweep reports to keep. */
-    keepReports: 12,
+    /** Reserve five requests for independent, pair-specific confirmation. */
+    maxChecks: 5,
+    maxChanges: 3,
+    action: { duplicate: 0.95, replaced: 0.97, ended: 0.99, target: 0.98, confirm: 0.99, riskMax: 0.01 },
     /** Notes with a probability at or above this, but below an action threshold, are listed to help tuning. */
     borderlineMin: 0.5,
     /** Longest lists in the report. */
     reportLimits: { unused: 40, borderline: 30 },
-    /** A sweep only reports. Every threshold here decides what it would propose, and it proposes no forget. */
+    /** Review only. None of these thresholds authorize writes. */
     thresholds: {
         /**
          * P(a note saved later contradicts or replaces it, by `saved_at`) or P(duplicate) needed to put a

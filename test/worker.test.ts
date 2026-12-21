@@ -5,6 +5,9 @@ import { Miniflare, Response } from 'miniflare';
 import { expect, it } from 'vitest';
 import { unstable_splitSqlQuery } from 'wrangler';
 import { z } from 'zod';
+import { runSweep } from '../src/sweep';
+import { EMBEDDING_MODEL } from '../src/vectors';
+import { scriptedJev } from './jev';
 
 const origin = 'https://memory.example';
 const resource = `${origin}/mcp`;
@@ -100,4 +103,15 @@ it('carries the signed-in viewer through the Durable Object into D1 without an M
     expect(reports.results).toHaveLength(1);
     expect(reports.results[0]!.report).toMatch(/DRY RUN[\s\S]*OPENCODE_GO_API_KEY is not set/);
     expect((await call('sweep_report', {})).report).toBe(reports.results[0]!.report);
+
+    // Exercise the conditional audit + updates against D1 itself, including the undo query.
+    await db.prepare(`INSERT INTO notes(topic,text,created_at) VALUES
+        ('Disk','Use A','2026-01-01T01:00:00.000Z'),('Disk','Use A','2026-01-02T01:00:00.000Z')`).run();
+    await db.prepare("INSERT INTO note_vectors SELECT id, ?1, 'fw==' FROM notes WHERE id IN (2,3)").bind(EMBEDDING_MODEL).run();
+    const { jev } = scriptedJev({ dup_2: 1, by_2: '#3', confirm: 1 });
+    const applied = await runSweep(db, jev, new Date(), 'apply');
+    expect((await call('sweep_report', {})).report).toContain('Applied (1)');
+    expect((await call('get', { id: 2 })).note.superseded_by).toBe(3);
+    expect(await db.prepare(readFileSync('undo-sweep.sql', 'utf8')).bind(applied.id, 2, 3).first()).toEqual({ id: 3 });
+    expect((await call('get', { id: 2 })).note.superseded_by).toBeUndefined();
 });

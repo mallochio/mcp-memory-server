@@ -28,9 +28,10 @@
       "binding": "OAUTH_KV"
     }
   ],
-  // Weekly dry-run sweep of the notes (src/sweep.ts), Mondays 04:00 UTC. It only writes a report.
+  // Weekly sweep, Mondays 04:00 UTC. Anything except "apply" is report-only.
   "triggers": { "crons": ["0 4 * * 1"] },
   "vars": {
+    "MEMORY_SWEEP_MODE": "apply",
     // Comma-separated hostnames whose browser Origin may call /mcp (port-agnostic).
     // Requests with no Origin header (non-browser MCP clients) are always allowed.
     "ALLOWED_ORIGIN_HOSTNAMES": "mcp-memory.siddsantham.workers.dev,localhost,127.0.0.1,[::1]",
@@ -46,5 +47,5 @@
   // Secrets GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET aren't listed here, so the first deploy can
   // run before the GitHub OAuth app exists. Set them with `npx wrangler secret put` once it does.
   // The same goes for OPENCODE_GO_API_KEY, the OpenCode Go key the gate and sweep call Jev with.
-  // Without it they fail open (writes go ahead) and log why.
+  // Without it normal writes go ahead, but the sweep makes no changes to notes.
 }

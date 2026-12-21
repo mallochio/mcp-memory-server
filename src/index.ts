@@ -90,9 +90,9 @@ export class Memory extends DurableObject<Env> {
         return mcp.fetch(limited);
     }
 
-    /** The weekly dry-run sweep. It runs here, not in the cron handler, to get a Durable Object's CPU budget instead of the Free plan's 10 ms. */
+    /** Run here for the Durable Object's CPU budget. */
     sweep() {
-        return runSweep(this.env.DB, createJev(this.env.OPENCODE_GO_API_KEY));
+        return runSweep(this.env.DB, createJev(this.env.OPENCODE_GO_API_KEY), new Date(), this.env.MEMORY_SWEEP_MODE);
     }
 }
 
@@ -127,6 +127,7 @@ export default {
         ctx.waitUntil(
             env.MEMORY.getByName('sweep')
                 .sweep()
+                .then(({ id, summary }) => console.log(JSON.stringify({ event: 'memory_sweep', report_id: id, summary })))
                 .catch(error => console.error(JSON.stringify({ event: 'memory_sweep_failed', error: String(error) })))
         );
     }
