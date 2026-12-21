@@ -3,7 +3,8 @@
  * worth making, using the existing notes closest to it (found with the embeddings in note_vectors).
  * In log-only mode it records the verdict and Jev's probabilities and the write goes ahead; in
  * enforce mode it refuses a write it would stop, with a message telling the agent what to do
- * instead. If Jev or its key is unavailable the write goes ahead and the failure is logged.
+ * instead: skip it, or supersede note N. Every check is logged, allowed or refused. If Jev or its
+ * key is unavailable the write goes ahead and the failure is logged.
  * Thresholds and the mode are in gate-config.ts.
  */
 
@@ -23,7 +24,7 @@ type Tool = 'remember' | 'supersede' | 'forget';
 export interface Decision {
     verdict: string;
     /** What the gate wants: allow, or stop the write with `message` for the agent. */
-    action: 'allow' | 'block' | 'reject';
+    action: 'allow' | 'block';
     message?: string;
     /** Jev's probabilities by question id. */
     probabilities: Record<string, number | Record<string, number>>;
@@ -139,14 +140,8 @@ function judgeRemember(
             message: `Memory gate: this note ${stale ? 'makes' : 'updates'} ${label}${stale ? ' out of date' : ''}. Save it again with supersedes set to ${closest?.id ?? 'that note'}, so the old note is replaced and not left beside it.`
         };
     }
-    if (p.worth_saving <= T.notWorthRejectBelow) {
-        return {
-            verdict: 'not_worth',
-            action: 'reject',
-            message:
-                'Memory gate: this note was not saved because it is unlikely to be useful later (the code, the git history, or a guidance file already records it). Continue without it.'
-        };
-    }
+    // Advisory only: logged so a week of verdicts shows what it would catch, but it never stops a write.
+    if (p.worth_saving <= T.notWorthRejectBelow) return { verdict: 'not_worth', action: 'allow' };
     return { verdict: 'save', action: 'allow' };
 }
 
@@ -211,7 +206,7 @@ export async function gateSupersede(db: D1Database, jev: Jev, id: number, supers
             ...base,
             verdict: 'supersede_doubtful',
             action: 'block',
-            message: `Memory gate: note ${replacement.id} does not look like a newer version of note ${replaced.id} ("${replaced.topic}"). Do not link them: keep both, or check the ids.`
+            message: `Memory gate: note ${replacement.id} does not look like a newer version of note ${replaced.id} ("${replaced.topic}"). Do not link them: leave both notes as they are. If you meant to replace a different note, call supersede again with id ${replacement.id} and that note's id as supersedes.`
         };
     }
     return { ...base, verdict: 'supersede_ok', action: 'allow' };
@@ -265,7 +260,7 @@ function judgeForget(
     return {
         verdict: 'forget_unjustified',
         action: 'block',
-        message: `Memory gate: not enough evidence to forget note ${target.id}. A note is stale only if a later note contradicts it, the task or deadline it describes has ended (state notes only), or it duplicates another. "Unused for a long time" is grounds for review, not for forgetting. Leave it, or supersede it with a newer note.`
+        message: `Memory gate: not enough evidence to forget note ${target.id}. Skip the forget and leave the note as it is. A note is stale only if a later note contradicts it, the task or deadline it describes has ended (state notes only), or it duplicates another; "unused for a long time" is grounds for review, not for forgetting. If a newer note replaces it, call supersede with that note's id and supersedes ${target.id}.`
     };
 }
 
@@ -331,6 +326,7 @@ export async function applyGate(gate: GateRuntime, tool: Tool, decide: () => Pro
             verdict: decision.verdict,
             action: decision.action,
             refused: stops && gate.mode === 'enforce',
+            ...(stops && gate.mode === 'enforce' ? { message: decision.message } : {}),
             probabilities: decision.probabilities,
             existing_ids: decision.existingIds,
             jev: decision.jev

@@ -4,7 +4,7 @@ import { JevUnavailable, type Jev, type Question } from '../src/jev';
 interface AskedState {
     today: string;
     existing_memories: { id: number }[];
-    memories: { id: number; date: string }[];
+    memories: { id: number; date: string; saved_at: string }[];
 }
 
 /**

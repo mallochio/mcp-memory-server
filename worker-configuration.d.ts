@@ -7,7 +7,7 @@ interface __BaseEnv_Env {
 	AI: Ai;
 	ALLOWED_ORIGIN_HOSTNAMES: "mcp-memory.siddsantham.workers.dev,localhost,127.0.0.1,[::1]";
 	ALLOWED_GITHUB_IDS: "9208406";
-	MEMORY_GATE_MODE: "log-only";
+	MEMORY_GATE_MODE: "enforce";
 	MEMORY: DurableObjectNamespace<import("./src/index").Memory>;
 }
 declare namespace Cloudflare {

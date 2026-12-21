@@ -1,8 +1,8 @@
 /**
  * The weekly sweep, run by the Cloudflare cron trigger. It groups active notes by subject using the
  * stored embeddings, asks Jev about each group (SWEEP.groupSize notes at a time, never the whole
- * store), with each note's date and today's date, and writes a report of what it WOULD supersede or
- * flag for review. It is a dry run: notes are only read, and the one thing written is the report in
+ * store), with each note's date, the time it was saved (`saved_at`, which decides which of two
+ * notes is later), and today's date, and writes a report of what it WOULD supersede or flag for review. It is a dry run: notes are only read, and the one thing written is the report in
  * sweep_reports. It never proposes forget, and it does not count as a "use" of any note, because it
  * does not go through recall or get: recordUse is never called.
  */
@@ -22,7 +22,10 @@ interface SweepNote {
     project: string;
     /** decided_on, or the day it was saved. */
     date: string;
+    /** The day it was saved, for the unused check. */
     saved: string;
+    /** The full ISO time it was saved. Same-day notes differ only here. */
+    savedAt: string;
     text: string;
     uses: number;
     lastUsedAt?: string;
@@ -52,6 +55,20 @@ function unit(encoded: string): Float32Array | undefined {
     return length ? Float32Array.from(components, value => value / length) : undefined;
 }
 
+/**
+ * created_at as a full UTC ISO time. A value that is missing or does not parse (an old or hand-made
+ * row, such as "2026-03-01 09:30:00" or a bare date) is read as UTC, and one that cannot be read at
+ * all falls back to the note's date at midnight (the epoch when it has none), so Jev always sees a time and not a gap.
+ */
+export function isoTime(createdAt: string | null | undefined, fallbackDate: string | null): string {
+    const raw = (createdAt ?? '').trim();
+    const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw) ? raw : `${raw.replace(' ', 'T')}${raw.includes('T') || raw.includes(' ') ? 'Z' : 'T00:00:00Z'}`;
+    const parsed = Date.parse(zoned);
+    if (raw && !Number.isNaN(parsed)) return new Date(parsed).toISOString();
+    const day = Date.parse(`${(fallbackDate ?? '').slice(0, 10)}T00:00:00Z`);
+    return new Date(Number.isNaN(day) ? 0 : day).toISOString();
+}
+
 const cosine = (a: Float32Array, b: Float32Array) => a.reduce((sum, value, index) => sum + value * b[index]!, 0);
 
 /** Active notes without an active replacement, newest first, with their usage and embedding. Read only. */
@@ -75,6 +92,7 @@ async function readNotes(db: D1Database): Promise<SweepNote[]> {
         project: row.project,
         date: (row.decided_on ?? row.created_at).slice(0, 10),
         saved: row.created_at.slice(0, 10),
+        savedAt: isoTime(row.created_at, row.decided_on),
         text: row.text,
         uses: row.uses ?? 0,
         ...(row.last_used_at ? { lastUsedAt: row.last_used_at } : {}),
@@ -133,7 +151,7 @@ const viewOf = (note: SweepNote) => ({
     kind: note.kind,
     project: note.project,
     date: note.date,
-    ...(note.saved !== note.date ? { saved: note.saved } : {}),
+    saved_at: note.savedAt,
     text: note.text
 });
 
@@ -141,7 +159,7 @@ function relatedQuestions(note: SweepNote, others: SweepNote[]): Record<string, 
     return {
         [`contra_${note.id}`]: {
             type: 'noul',
-            instructions: `Do the memories in \`memories\` with a LATER \`date\` than memory #${note.id} contradict or replace it, so that #${note.id} is no longer true? Memories with an earlier or equal date do not count.`
+            instructions: `Does any memory in \`memories\` whose \`saved_at\` is later than memory #${note.id}'s \`saved_at\` contradict or replace memory #${note.id}, so that #${note.id} is no longer true?`
         },
         [`dup_${note.id}`]: {
             type: 'noul',
@@ -339,7 +357,7 @@ function failureLines({ failures }: ReportInput): string[] {
 function renderReport(input: ReportInput): string {
     const { notes, groups, examined, usage, failures, proposals, reviews, unused, borderline } = input;
     const cost = `Measured Jev cost: $${usage.costUSD.toFixed(5)} for ${usage.inputTokens.toLocaleString('en-US')} input tokens (${usage.model || 'no model'}; output is free). Wall time ${input.seconds.toFixed(1)}s.`;
-    const thresholds = `Thresholds (placeholders): supersede ≥ ${T.supersedeMin}, replacement ≥ ${T.replacementMin}, ended-review ≥ ${T.endedReviewMin} (kinds: ${T.endedReviewKinds.join(', ')}). A sweep never proposes forget.`;
+    const thresholds = `Thresholds: supersede ≥ ${T.supersedeMin}, replacement ≥ ${T.replacementMin}, ended-review ≥ ${T.endedReviewMin} (kinds: ${T.endedReviewKinds.join(', ')}). The supersede proposals are for review only: the sweep supersedes and forgets nothing.`;
     return `${[
         '# Memory sweep (DRY RUN)',
         '',

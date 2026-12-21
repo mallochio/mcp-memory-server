@@ -1,9 +1,9 @@
 /**
  * Every tunable of the Jev decision gate and the weekly sweep lives in this file.
  *
- * THE THRESHOLDS ARE PLACEHOLDERS: conservative guesses, not calibrated values. A separate
- * evaluation thread (https://ampcode.com/threads/T-01a29751-b6d2-761b-9e3e-c2aaefb49536) will
- * supply real ones; paste them into GATE and SWEEP below.
+ * The thresholds come from the Jev evaluation (https://ampcode.com/threads/T-01a29751-b6d2-761b-9e3e-c2aaefb49536),
+ * a replay of 181 labelled notes. They were tuned on those same cases and the replay supplied the
+ * close notes, so it did not test live retrieval: review the logged verdicts before loosening anything.
  *
  * When a note counts as stale. A note is stale only with evidence:
  *   1. a later note contradicts or replaces it,
@@ -17,8 +17,8 @@
 /**
  * "log-only": the gate records Jev's verdict and probabilities and the write goes ahead as normal.
  * "enforce": the gate refuses a write it would have stopped, with a message telling the agent to
- * skip it or supersede. Set with the MEMORY_GATE_MODE variable in wrangler.jsonc; anything but
- * "enforce" means log-only. Do not enforce until the thresholds below are tuned.
+ * skip it or supersede note N. Set with the MEMORY_GATE_MODE variable in wrangler.jsonc; anything
+ * but "enforce" means log-only. Production runs "enforce": a missed memory costs less than clutter.
  */
 export type GateMode = 'log-only' | 'enforce';
 
@@ -46,17 +46,21 @@ export const GATE = {
     /** Characters of the candidate sent to Jev. */
     maxCharsCandidate: 3_000,
     remember: {
-        /** P(duplicate) at or above this: refuse, tell the agent to skip. */
-        duplicateBlock: 0.85,
+        /** P(duplicate) at or above this: refuse, tell the agent to skip. At the old 0.85 it caught 0 of 4 duplicates. */
+        duplicateBlock: 0.30,
         /** P(update of an existing note) at or above this: refuse, tell the agent to supersede. */
-        updateBlock: 0.8,
+        updateBlock: 0.90,
         /** P(makes an existing note stale) at or above this: refuse, tell the agent to supersede. */
         makesStaleBlock: 0.8,
-        /** P(worth saving) at or below this: refuse, the agent continues without saving. */
-        notWorthRejectBelow: 0.15
+        /**
+         * P(worth saving) at or below this is logged as "not_worth" and ADVISORY ONLY: the write still
+         * goes ahead, because at 0.15 the score rejected 10 of 50 useful notes and the evaluation had no
+         * sample of routine writes to show what it catches. Only the other checks can refuse a save.
+         */
+        notWorthRejectBelow: 0.01
     },
     supersede: {
-        /** P(the new note really replaces the old one) below this: refuse with a warning. */
+        /** P(the new note really replaces the old one) below this: refuse, tell the agent to keep both. */
         replacesMin: 0.6
     },
     forget: {
@@ -64,7 +68,7 @@ export const GATE = {
         evidenceMin: 0.97,
         /** Only these kinds can be forgotten because their task has ended (criterion 2). */
         endedKinds: ['state'] as string[],
-        /** P(contradicted by a later note) or P(duplicate) at or above this: refuse and ask for supersede instead. */
+        /** P(contradicted by a later note) or P(duplicate) at or above this: refuse and ask for supersede instead. Not retuned: the evaluation's 0.40 applies to the sweep wording, which this question does not use. */
         supersedeInsteadMin: 0.85
     }
 };
@@ -96,8 +100,13 @@ export const SWEEP = {
     reportLimits: { unused: 40, borderline: 30 },
     /** A sweep only reports. Every threshold here decides what it would propose, and it proposes no forget. */
     thresholds: {
-        /** P(a newer note contradicts or replaces it) or P(duplicate) needed to propose a supersede... */
-        supersedeMin: 0.9,
+        /**
+         * P(a note saved later contradicts or replaces it, by `saved_at`) or P(duplicate) needed to put a
+         * supersede in the report. It only proposes: nothing is superseded or forgotten, and a person
+         * reviews each line. With the timestamp wording 0.40 caught 13 of 13 never-superseded stale notes
+         * and flagged 0 of 102 controls (0.30 flagged 3 of them); at the old 0.9 the old wording caught 3 of 13.
+         */
+        supersedeMin: 0.4,
         /** ...and the probability that the note named as the replacement really is it. */
         replacementMin: 0.6,
         /** P(task or deadline has ended) needed to flag a note for human review. */

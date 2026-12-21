@@ -46,7 +46,7 @@ describe('the decision gate on remember', () => {
         expect(vectors.results).toEqual([{ note_id: 1 }, { note_id: 2 }]);
     });
 
-    it('in enforce mode refuses a duplicate, an update, and a note not worth saving, and lets a replacement through', async () => {
+    it('in enforce mode lets a remember that names what it replaces through, even when it looks like a duplicate', async () => {
         const { call } = gated({ duplicate: 0.93, closest: '#1' }, 'enforce');
         await call('remember', first);
 
@@ -59,15 +59,45 @@ describe('the decision gate on remember', () => {
         const replaced = await call('remember', { ...repeat, supersedes: 1 });
         expect(replaced.isError).toBeUndefined();
         expect(replaced.structuredContent?.supersedes).toBe(1);
+    });
 
-        const update = gated({ update_existing: 0.9, closest: '#1', worth_saving: 0.9 }, 'enforce');
-        await update.call('remember', first);
-        expect((await update.call('remember', repeat)).content[0]!.text).toMatch(/updates note 1.*supersedes set to 1/);
+    it('refuses a duplicate in enforce mode and lets a useful standalone save through', async () => {
+        const { call } = gated({ duplicate: 0.93, closest: '#1' }, 'enforce');
+        // Nothing close yet: the first save is a useful standalone note and goes through.
+        const saved = await call('remember', first);
+        expect(saved.isError).toBeUndefined();
+        expect(logged('memory_gate')[0]).toMatchObject({ verdict: 'save', action: 'allow', refused: false, existing_ids: [] });
 
-        const trivia = gated({ worth_saving: 0.05 }, 'enforce');
-        const rejected = await trivia.call('remember', first);
-        expect(rejected.isError).toBe(true);
-        expect(rejected.content[0]!.text).toMatch(/not saved because it is unlikely to be useful/);
+        const refused = await call('remember', repeat);
+        expect(refused.isError).toBe(true);
+        expect(refused.content[0]!.text).toMatch(/duplicates note 1 \("Deployment process"\)\. Skip it.*supersedes set to 1/);
+        // The refusal is logged with its message and probabilities, for a later review.
+        expect(logged('memory_gate')[1]).toMatchObject({ verdict: 'duplicate', refused: true, probabilities: { duplicate: 0.93 }, message: refused.content[0]!.text });
+        expect((await call('list', {})).structuredContent?.notes).toHaveLength(1);
+    });
+
+    it('treats worth_saving as advisory: a score under notWorthRejectBelow is logged and the note still saves', async () => {
+        const { call } = gated({ worth_saving: 0.005 }, 'enforce');
+        const saved = await call('remember', first);
+        expect(saved.isError).toBeUndefined();
+        expect(logged('memory_gate')[0]).toMatchObject({ verdict: 'not_worth', action: 'allow', refused: false, probabilities: { worth_saving: 0.005 } });
+    });
+
+    // Each cutoff is inclusive: P at the cutoff is refused, P just under it is not.
+    it.each([
+        ['duplicate', 0.3, 0.29, /duplicates note 1/],
+        ['update_existing', 0.9, 0.89, /updates note 1.*supersedes set to 1/],
+        ['makes_stale', 0.8, 0.79, /makes note 1.*out of date.*supersedes set to 1/]
+    ] as const)('refuses on %s at %s and not at %s', async (question, cutoff, under, message) => {
+        const refusing = gated({ [question]: cutoff, closest: '#1' }, 'enforce');
+        await refusing.call('remember', first);
+        const refused = await refusing.call('remember', repeat);
+        expect(refused.isError).toBe(true);
+        expect(refused.content[0]!.text).toMatch(message);
+
+        const passing = gated({ [question]: under, closest: '#1' }, 'enforce');
+        await passing.call('remember', first);
+        expect((await passing.call('remember', repeat)).isError).toBeUndefined();
     });
 
     it('fails open and logs when Jev is down or has no key, even in enforce mode', async () => {
@@ -94,7 +124,7 @@ describe('the decision gate on supersede and forget', () => {
         await doubtful.call('remember', repeat);
         const refused = await doubtful.call('supersede', { id: 2, supersedes: 1 });
         expect(refused.isError).toBe(true);
-        expect(refused.content[0]!.text).toMatch(/does not look like a newer version/);
+        expect(refused.content[0]!.text).toMatch(/does not look like a newer version of note 1.*leave both notes as they are.*supersede again with id 2/);
 
         const logOnly = gated({ replaces: 0.2 }, 'log-only');
         await logOnly.call('remember', first);
@@ -129,6 +159,29 @@ describe('the decision gate on supersede and forget', () => {
         const refused = await call('forget', { id: 1 });
         expect(refused.isError).toBe(true);
         expect(refused.content[0]!.text).toMatch(/contradicted by note 2.*supersede with id 2 and supersedes 1/);
+    });
+
+    it('refuses a supersede under replacesMin 0.60 and allows it at 0.60', async () => {
+        for (const [replaces, refused] of [[0.59, true], [0.6, false]] as const) {
+            const { call } = gated({ replaces }, 'enforce');
+            await call('remember', first);
+            await call('remember', repeat);
+            expect((await call('supersede', { id: 2, supersedes: 1 })).isError === true).toBe(refused);
+        }
+    });
+
+    it('forgets only at ended 0.97 or more, and only a state note', async () => {
+        for (const [ended, refused] of [[0.96, true], [0.97, false]] as const) {
+            const { call } = gated({ ended }, 'enforce');
+            const id = (await call('remember', { topic: 'Rollout paused', text: 'The rollout is paused until Friday.', kind: 'state' })).structuredContent!.id;
+            const result = await call('forget', { id });
+            expect(result.isError === true).toBe(refused);
+            if (refused) expect(result.content[0]!.text).toMatch(/Skip the forget and leave the note as it is.*supersede with that note's id and supersedes 1/);
+        }
+        // Not asked, so not allowed, however sure Jev would be.
+        const { call } = gated({ ended: 1 }, 'enforce');
+        const note = (await call('remember', { topic: 'Pilot', text: 'We ran a pilot of the new queue.', kind: 'note' })).structuredContent!.id;
+        expect((await call('forget', { id: note })).isError).toBe(true);
     });
 
     it('lets a note that already has a replacement be forgotten without asking Jev', async () => {
@@ -183,6 +236,49 @@ describe('the weekly dry-run sweep', () => {
         expect(report).toMatch(/Flagged for human review \(1\)\s+- #4 Billing freeze/);
         expect(report).toMatch(/Unused for 90\+ days[^\n]*\(1\)\s+- #5 Misc/);
         expect(outcome.summary).toMatch(/Would supersede 1, flag 1 for review/);
+    });
+
+    it('asks about contradiction by saved_at, with a full ISO time on every note, so same-day notes can be ordered', async () => {
+        vi.spyOn(console, 'log').mockImplementation(() => {});
+        const { db } = await seed();
+        // Notes 1 and 2 were saved the same day; 1 is missing a usable timestamp and 2 has a space-separated one.
+        await db.prepare("UPDATE notes SET created_at = '2026-03-01 09:30:00' WHERE id = 1").run();
+        await db.prepare("UPDATE notes SET created_at = '2026-03-01T17:45:10.250Z' WHERE id = 2").run();
+        await db.prepare("UPDATE notes SET created_at = 'garbage' WHERE id = 4").run();
+        const { jev, calls } = scriptedJev();
+        await runSweep(db, jev);
+
+        const related = calls.find(call => 'contra_1' in call.questions)!;
+        expect(related.state.memories.map(note => [note.id, note.saved_at])).toEqual([
+            [1, '2026-03-01T09:30:00.000Z'],
+            [2, '2026-03-01T17:45:10.250Z']
+        ]);
+        expect(related.questions.contra_1).toEqual({
+            type: 'noul',
+            instructions: "Does any memory in `memories` whose `saved_at` is later than memory #1's `saved_at` contradict or replace memory #1, so that #1 is no longer true?"
+        });
+        // Every note sent to Jev has a valid time, even the one whose created_at could not be read (it falls back to midnight of its date).
+        const sent = calls.flatMap(call => call.state.memories);
+        expect(sent.every(note => !Number.isNaN(Date.parse(note.saved_at)) && note.saved_at.endsWith('Z'))).toBe(true);
+        expect(sent.find(note => note.id === 4)!.saved_at).toBe('1970-01-01T00:00:00.000Z');
+        expect(JSON.stringify(calls)).not.toContain('Memories with an earlier or equal date');
+    });
+
+    it('proposes a supersede for review at P 0.40 with its replacement evidence, and not at 0.39', async () => {
+        vi.spyOn(console, 'log').mockImplementation(() => {});
+        const { db } = await seed();
+        const snapshot = async () => JSON.stringify((await db.prepare('SELECT * FROM notes').all()).results);
+        const before = await snapshot();
+
+        const low = await runSweep(db, scriptedJev({ contra_1: 0.39, by_1: '#2' }).jev);
+        expect(low.summary).toMatch(/Would supersede 0/);
+
+        const outcome = await runSweep(db, scriptedJev({ contra_1: 0.4, by_1: '#2' }).jev);
+        const { report } = (await db.prepare('SELECT report FROM sweep_reports WHERE id = ?1').bind(outcome.id).first<{ report: string }>())!;
+        expect(report).toMatch(/supersede ≥ 0\.4,.*for review only: the sweep supersedes and forgets nothing/);
+        expect(report).toMatch(/\| #2 Disk migration done[^|]*\| #1 Disk migration \[state[^|]*\| contradicted \| 0\.40 \| 0\.00 \| 1\.00 \|/);
+        // Nothing was superseded or forgotten.
+        expect(await snapshot()).toBe(before);
     });
 
     it('flags an ended task only on a state note, and does not propose a supersede it cannot make', async () => {
