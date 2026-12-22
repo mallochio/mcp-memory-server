@@ -143,7 +143,7 @@ npx wrangler secret put GITHUB_CLIENT_SECRET
 
 Then connect a client to `https://mcp-memory.<subdomain>.workers.dev/mcp`.
 
-After the first time, deploy with `npm run deploy`, which applies new migrations before it deploys the code, so the new code never runs against the old schema. Run it again after changing `ALLOWED_GITHUB_IDS`.
+After the first time, deploy with `npm run deploy`, which applies new migrations before it deploys the code, so the new code never runs against the old schema. Run it again after changing `ALLOWED_GITHUB_IDS`. It refuses to deploy unless `HEAD` is clean, is the latest `main` on GitHub, and is signed off.
 
 If a first deploy fails after it created the KV namespace, the retry stops with "The KV Namespace "mcp-memory-oauth-kv" already exists". Delete that empty namespace (`npx wrangler kv namespace list`, then `npx wrangler kv namespace delete --namespace-id <id>`) and deploy again.
 

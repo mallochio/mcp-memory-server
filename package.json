@@ -4,6 +4,7 @@
   "description": "Stateless MCP memory server on Cloudflare Workers + D1",
   "scripts": {
     "dev": "wrangler d1 migrations apply mcp-memory --local -y && wrangler dev --local --test-scheduled",
+    "predeploy": "scripts/check-deployable.sh",
     "deploy": "wrangler d1 migrations apply mcp-memory --remote -y && wrangler deploy",
     "deploy:first": "wrangler deploy && wrangler d1 migrations apply mcp-memory --remote -y",
     "typecheck": "tsc",

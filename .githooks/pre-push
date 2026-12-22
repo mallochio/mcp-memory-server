@@ -22,6 +22,7 @@ while read -r _local_ref local_sha remote_ref _remote_sha; do
     [ "$local_sha" = "$(git rev-parse HEAD)" ] || fail "check out $local_sha before pushing it to main: the check runs on HEAD."
     command -v just >/dev/null || fail "install just (https://just.systems) to run the checks."
     command -v gh >/dev/null || fail "install gh and run 'gh extension install basecamp/gh-signoff' to sign off."
+    [ "$(gh api 'repos/{owner}/{repo}' --jq .permissions.push </dev/null 2>/dev/null)" = true ] || fail "gh cannot sign off here; sign in with 'gh auth login' first."
 
     just check </dev/null || fail "just check failed; main was not pushed."
     git push --quiet --no-verify --force "$remote" "$local_sha:refs/heads/signoff-staging" </dev/null
