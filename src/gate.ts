@@ -147,7 +147,7 @@ function judgeRemember(
 
 /** `vector` is the candidate's embedding from candidateVector, or null. */
 export async function gateRemember(db: D1Database, jev: Jev, parsed: ParsedRemember, vector: number[] | null): Promise<Decision> {
-    const probe: SimilarProbe = { id: 0, topic: parsed.topic, project: parsed.project, scope: parsed.scope, supersedes: parsed.supersedes ?? undefined };
+    const probe: SimilarProbe = { id: 0, topic: parsed.topic, project: parsed.project, scope: parsed.scope, supersedes: parsed.supersedes ?? undefined, tags: parsed.tags };
     const close = await similarNotes(db, probe, vector, { limit: GATE.neighbours });
     const existing = await readViews(
         db,

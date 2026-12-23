@@ -1,5 +1,6 @@
 import { createMcpHandler } from '@modelcontextprotocol/server';
 import type { GateRuntime } from '../src/gate';
+import type { WebDeps } from '../src/web';
 import type { Viewer } from '../src/notes';
 import { buildServer } from '../src/tools';
 import { createTestDb } from './db';
@@ -13,12 +14,12 @@ export interface ToolResult {
     isError?: boolean;
 }
 
-/** The server as a client reaches it: JSON-RPC over the SDK's HTTP handler. Pass `gate` to put the decision gate in front of writes. */
-export function connect(options: { gate?: GateRuntime } = {}) {
+/** The server as a client reaches it: JSON-RPC over the SDK's HTTP handler. Pass `gate` to put the decision gate in front of writes, and `web` for remember_url. */
+export function connect(options: { gate?: GateRuntime; web?: WebDeps } = {}) {
     const db = createTestDb() as unknown as D1Database;
     const deferred: Promise<unknown>[] = [];
     const handler = createMcpHandler(
-        () => buildServer(db, viewer, { origin: 'https://memory.example', embed: fakeEmbed, gate: options.gate, defer: work => void deferred.push(work) }),
+        () => buildServer(db, viewer, { origin: 'https://memory.example', embed: fakeEmbed, gate: options.gate, web: options.web, defer: work => void deferred.push(work) }),
         { legacy: 'stateless' }
     );
     let nextId = 1;

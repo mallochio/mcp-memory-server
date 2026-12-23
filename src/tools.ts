@@ -3,6 +3,7 @@
 import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
 import { cleanupReport, formatCleanupReport } from './cleanup';
+import { type ImportInput, importUrl } from './extract';
 import { applyGate, candidateVector, gateForget, gateRemember, gateSupersede, type GateRuntime } from './gate';
 import {
     DEFAULT_RESULTS,
@@ -11,6 +12,7 @@ import {
     formatPreview,
     forgetNote,
     getNote,
+    IMPORT_TAG,
     insertNote,
     KINDS,
     listNotes,
@@ -32,8 +34,9 @@ import {
 import { type RecallResult, recallNotes, type SimilarNote, similarNotes } from './search';
 import { latestSweepReport } from './sweep';
 import { type Embed, embedNote } from './vectors';
+import type { WebDeps } from './web';
 
-export const VERSION = '1.3.0';
+export const VERSION = '1.4.0';
 
 /** What the tools need from the Worker around them. */
 export interface Runtime {
@@ -43,6 +46,8 @@ export interface Runtime {
     embed?: Embed;
     /** The Jev decision gate in front of remember, supersede, and forget. Without it those tools write as before. */
     gate?: GateRuntime;
+    /** Page fetching and extraction. Without it there is no remember_url tool. */
+    web?: WebDeps;
     /** Run bookkeeping after the response has been sent, so it never slows or fails a read. */
     defer(work: Promise<unknown>): void;
 }
@@ -87,7 +92,8 @@ const previewSchema = z.object({
     scope: z.literal('personal').optional().describe('Present only on personal notes.'),
     truncated: z.literal(true).optional().describe('Present when the text is longer than the excerpt; call get for all of it.'),
     superseded_by: metaShape.superseded_by,
-    caution: metaShape.caution
+    caution: metaShape.caution,
+    source: z.string().optional().describe('Present only on notes imported from the web: the page whose claims these are.')
 });
 
 const idOutput = z.object({ id: z.number().int(), topic: z.string() });
@@ -153,6 +159,13 @@ export function buildServer(db: D1Database, viewer: Viewer, runtime: Runtime): M
         return vector;
     }
 
+    /** Gate, insert, and look for close notes: the path every new note takes. */
+    async function save(parsed: ParsedRemember) {
+        const vector = await gatedVector(parsed);
+        const note = await insertNote(db, viewer, parsed);
+        return { note, similar: await closeNotes(note, vector) };
+    }
+
     server.registerTool(
         'remember',
         {
@@ -216,10 +229,7 @@ export function buildServer(db: D1Database, viewer: Viewer, runtime: Runtime): M
         },
         async input => {
             try {
-                const parsed = parseRemember(input);
-                const vector = await gatedVector(parsed);
-                const note = await insertNote(db, viewer, parsed);
-                const similar = await closeNotes(note, vector);
+                const { note, similar } = await save(parseRemember(input));
                 const replaces = note.supersedes != null ? `, replacing note ${note.supersedes}` : '';
                 const advice = similar.length
                     ? `If note ${note.id} replaces one of the similar notes, supersede with id ${note.id} and supersedes set to that note's id marks the older note out of date. If it only repeats one, forget ${note.id}.`
@@ -247,6 +257,66 @@ export function buildServer(db: D1Database, viewer: Viewer, runtime: Runtime): M
             }
         }
     );
+
+    async function rememberUrl(web: WebDeps, input: ImportInput) {
+        try {
+            const result = await importUrl(db, web, input);
+            if ('existing' in result) {
+                const { id, topic, source, project, superseded_by } = result.existing;
+                const replaced = superseded_by ? ` It has since been superseded by note ${superseded_by}.` : '';
+                const text = `Already saved as note ${id} (${topic}), from ${source}; nothing new was read by a model.${replaced} To extract it again, pass supersedes: ${superseded_by ?? id}.`;
+                return { content: [{ type: 'text' as const, text }], structuredContent: { id, topic, source, project, already_saved: true } };
+            }
+            const { note } = await save(result.parsed);
+            const replaces = note.supersedes != null ? ` It replaces note ${note.supersedes}.` : '';
+            const text = `Saved ${note.scope} note ${note.id} (${note.topic}). Coverage: ${result.coverage}.${replaces} Call get ${note.id} to read it.`;
+            return {
+                content: [{ type: 'text' as const, text }],
+                structuredContent: {
+                    id: note.id,
+                    topic: note.topic,
+                    source: note.source ?? '',
+                    project: note.project,
+                    already_saved: false,
+                    coverage: result.coverage,
+                    ...(note.supersedes != null ? { supersedes: note.supersedes } : {})
+                }
+            };
+        } catch (error) {
+            return toolError(error);
+        }
+    }
+
+    const { web } = runtime;
+    if (web) {
+        server.registerTool(
+            'remember_url',
+            {
+                title: 'Remember a web page or paper',
+                description:
+                    'Read a public https page and save concise notes on it: a paper (arXiv abstract, HTML, or PDF link, DOI link, or public text PDF), an article, or technical documentation. Call this when the user asks to save or read later a link. Papers get research question, method, findings, and limitations, with section or page references. The note says how much was read (full text, partial, or abstract only) and holds the authors\' claims, not the user\'s views. A link already imported returns its note without reading it again. Scanned PDFs, pages built by JavaScript, pages behind sign-in, audio, and video cannot be imported. Takes up to a minute.',
+                inputSchema: z.object({
+                    url: z.string().max(450).describe('The https link.'),
+                    focus: z.string().max(300).optional().describe('What the user wants it for. Adds a relevance line, kept apart from the authors\' claims.'),
+                    project: z.string().max(160).optional().describe('Optional project slug.'),
+                    tags: z.array(z.string().max(80)).max(11).optional().describe(`Optional tags. "${IMPORT_TAG}" is added to every import.`),
+                    scope: z.enum(SCOPES).optional().describe('"shared" (default) or "personal".'),
+                    supersedes: idInput.optional().describe('Id of an earlier import to read again and replace, for example with a new focus.')
+                }),
+                outputSchema: z.object({
+                    id: z.number().int(),
+                    topic: z.string(),
+                    source: z.string(),
+                    project: z.string(),
+                    already_saved: z.boolean(),
+                    coverage: z.string().optional().describe('How much of the document was read.'),
+                    supersedes: z.number().int().optional()
+                }),
+                annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true }
+            },
+            input => rememberUrl(web, input)
+        );
+    }
 
     server.registerTool(
         'recall',

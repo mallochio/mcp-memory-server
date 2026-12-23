@@ -2,7 +2,7 @@
 
 import { SWEEP } from './gate-config';
 import { choiceOf, type Jev, type JevResult, noulOf, type Question, topNote } from './jev';
-import { IS_SUPERSEDED, scopeCondition } from './notes';
+import { IS_IMPORTED, IS_SUPERSEDED, scopeCondition } from './notes';
 import { decodeVector, EMBEDDING_MODEL } from './vectors';
 
 const DAY_MS = 86_400_000;
@@ -83,7 +83,7 @@ async function readNotes(db: D1Database): Promise<SweepNote[]> {
              FROM notes AS n
              LEFT JOIN note_usage AS u ON u.note_id = n.id
              LEFT JOIN note_vectors AS v ON v.note_id = n.id AND v.model = ?2
-             WHERE n.deleted_at IS NULL AND ${scopeCondition(SWEEP.scope)} AND NOT ${IS_SUPERSEDED}
+             WHERE n.deleted_at IS NULL AND ${scopeCondition(SWEEP.scope)} AND NOT ${IS_SUPERSEDED} AND NOT ${IS_IMPORTED}
              ORDER BY n.id DESC`
         )
         .bind(SWEEP.maxCharsPerNote, EMBEDDING_MODEL)

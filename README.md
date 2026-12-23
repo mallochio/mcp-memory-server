@@ -9,6 +9,7 @@ This fork adds project and tag fields, kinds, replacements, a `list` tool, reque
 - **Origin check:** if a request has an `Origin` header, its hostname must be in `ALLOWED_ORIGIN_HOSTNAMES` (`wrangler.jsonc`), otherwise the server returns 403. Requests without an Origin header (non-browser MCP clients) are allowed.
 - **Tools:**
   - `remember(topic, text, kind, project?, tags?, decided_on?, source?, supersedes?, scope?)` saves a note and returns its `id`, project, normalized tags, and scope. `kind` is required: `decision`, `preference`, `state` (how something stands now, expected to change), `note` (a lasting fact or finding), or `log`. `decided_on` is the date a decision became true (`YYYY-MM-DD`), kept apart from `created_at`, the date it was saved. `source` points at the thread, commit, or document it came from. `supersedes` names the active note this one replaces. When existing notes are close to the new one, the result lists up to three of them as `similar`, so the caller can link or drop the new note instead of leaving two.
+  - `remember_url(url, focus?, project?, tags?, scope?, supersedes?)` reads a public web page or paper and saves concise notes on it (see [Importing links](#importing-links)).
   - `recall(query, project?, tag?, scope?, limit?, include_superseded?, include_weak?)` searches by key words and by meaning and returns up to 5 notes (`limit` 1 to 10), best first. It returns only notes that match well, so a question about something never saved gets no notes and a `message` saying memory has no record. Notes that have an active replacement are left out unless `include_superseded` is true. Each result is compact: `id`, `topic`, `project`, `date`, and an `excerpt` of up to 320 characters around the match, plus `kind`, `scope`, `truncated`, `superseded_by`, and `caution` only when they say something.
   - `get(id)` returns one active note's full text, tags, dates, source, who saved it, and replacement links.
   - `list(project?, tag?, scope?, limit?, cursor?)` returns active notes newest first, in the same compact shape as `recall`, 1 to 50 per page, including superseded notes. Pass `next_cursor` back as `cursor` to reach older notes.
@@ -43,6 +44,18 @@ The sweep checks up to five pairs separately and changes at most three notes. Bo
 **Review and undo.** Read `sweep_report()` for applied actions, ids, scores, and proposals. Verify ids against the applied section before undoing a change. Use `restore(id)` for archives. For links, run [`undo-sweep.sql`](undo-sweep.sql) in the `mcp-memory` D1 console after replacing `?1`, `?2`, `?3` with the numeric report, older note and newer note ids respectively. It returns the newer id only if it removed the recorded link. If no row returns, inspect both notes rather than forcing a change. A previously acted-on older note is excluded from future automatic changes even after undo.
 
 Locally, `npm run dev` serves `/__scheduled` for the cron: `curl "http://localhost:8787/__scheduled?cron=0+4+*+*+1"`. Put `OPENCODE_GO_API_KEY` in `.dev.vars` first. To set it in production without pasting it anywhere: `printenv OPENCODE_GO_API_KEY | npx wrangler secret put OPENCODE_GO_API_KEY`.
+
+## Importing links
+
+`remember_url` takes a public `https` link: a paper (arXiv abstract, HTML or PDF link, DOI link, or a text PDF), an article, or technical documentation. Code is in [`src/web.ts`](src/web.ts) (fetching) and [`src/extract.ts`](src/extract.ts) (notes).
+
+- **Notes.** Papers get research question, method, findings and limitations; articles main points, evidence and caveats; docs purpose, usage and constraints. A `focus` adds one relevance line, labelled as the model's inference. Each note states its coverage (full text, partial, or abstract only), and its `source` is the canonical URL, which `recall` and `get` return.
+- **Grounding.** The model (`@cf/zai-org/glm-4.7-flash`) must give a quote for each point. A point is dropped when its quote, or a figure it states, is not in the text read, and section or page references are worked out from the quote's position. This does not check that the point follows from the quote, so verify claims that matter.
+- **Repeats.** A link already imported returns its note without a model call. arXiv abstract, HTML, PDF and arXiv DOI links are one paper; the version read is recorded, and a newer version replaces the older note. `supersedes` reads a source again.
+- **Kept apart from your notes.** Imports carry the `url-import` tag. The gate compares them only with each other, the sweep skips them, and they can never supersede a note you or an agent wrote.
+- **Fetching.** Only `https` on the default port, with no credentials. Every redirect hop must be a host name that resolves to public addresses only, and `global_fetch_strictly_public` is set. The check and the request look the name up separately, so a DNS answer that changes in between is not caught; the Worker has no binding into a private network. No cookies are sent. Pages are capped at 3 MB, PDFs at 10 MB, redirects at 5.
+- **Cost.** 20 imports a day (`DAILY_IMPORTS`); a failed extraction counts too. The model reads at most 80,000 characters and writes at most 2,000 tokens, with one retry. An import takes about 10 to 200 neurons, so a normal day fits in the free 10,000. On Workers Paid, use past that allocation is billed at $0.011 per 1,000 neurons.
+- **Limits.** No scanned PDFs, pages built by JavaScript, sign-in pages, audio or video. Long documents are read at the start and end only. A published DOI and its arXiv preprint are saved as two notes.
 
 ## Personal notes
 
@@ -82,7 +95,7 @@ The GitHub token is used once to read the user's login and ID and is not stored.
 | `OPENCODE_GO_API_KEY` | secret (optional) | Without Jev the gate allows normal writes and the sweep changes no notes |
 | `MEMORY_SWEEP_MODE` | var | `apply` (as deployed) or `preview` |
 | `MEMORY_GATE_MODE` | var | `enforce` (as deployed) or `log-only` |
-| `AI` | Workers AI binding | Embeds notes and queries with `@cf/baai/bge-small-en-v1.5` |
+| `AI` | Workers AI binding | Embeds notes and queries with `@cf/baai/bge-small-en-v1.5`; for `remember_url`, converts pages and PDFs to text and extracts notes |
 | `assets` | Static assets (`public/`) | The server icons (`icon-512.png`, `icon-64.png`), served without sign-in and listed in `icons` of the initialize response |
 | `MEMORY` | SQLite-backed Durable Object | Runs the MCP SDK and note operations after authentication, one object per GitHub ID. No notes or sessions are stored in the object. |
 

@@ -3,7 +3,8 @@
   "name": "mcp-memory",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
-  "compatibility_flags": ["nodejs_compat"],
+  // global_fetch_strictly_public: fetch() for remember_url always goes out over the public internet.
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "observability": { "enabled": true },
   // The server icons (public/icon-*.png), served without sign-in so clients can fetch them for the `icons` in serverInfo.
   "assets": { "directory": "public" },

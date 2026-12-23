@@ -1,6 +1,7 @@
 import { DurableObject, env } from 'cloudflare:workers';
 import OAuthProvider from '@cloudflare/workers-oauth-provider';
 import { createMcpHandler, originValidationResponse } from '@modelcontextprotocol/server';
+import { DAILY_IMPORTS, EXTRACT_MODEL, MAX_OUTPUT_TOKENS } from './extract';
 import { gateMode } from './gate-config';
 import { type AuthEnv, githubHandler, isAllowedId, type Props } from './github-auth';
 import { createJev } from './jev';
@@ -8,6 +9,7 @@ import type { Viewer } from './notes';
 import { runSweep } from './sweep';
 import { buildServer, type Runtime } from './tools';
 import { EMBEDDING_MODEL, type Embed } from './vectors';
+import { resolveHost, type WebDeps } from './web';
 
 const MAX_REQUEST_BYTES = 1_000_000;
 
@@ -26,6 +28,42 @@ const embed: Embed = async texts => {
     if (!('data' in result) || !result.data) throw new Error('The embedding model returned no vectors.');
     return result.data;
 };
+
+/** The Workers AI and network halves of remember_url. toMarkdown is free for HTML and PDF. */
+const webDeps = (storage: DurableObjectStorage): WebDeps => ({
+    fetch: (input, init) => fetch(input, init),
+    resolve: host => resolveHost(host),
+    toMarkdown: async (bytes, mimeType, url) => {
+        const extension = mimeType === 'application/pdf' ? 'pdf' : 'html';
+        const result = await env.AI.toMarkdown(
+            { name: `document.${extension}`, blob: new Blob([bytes], { type: mimeType }) },
+            { conversionOptions: { pdf: { metadata: false }, html: { hostname: url } } }
+        );
+        return result.format === 'error' ? '' : result.data;
+    },
+    generate: async (system, user) => {
+        const result = (await env.AI.run(EXTRACT_MODEL, {
+            messages: [
+                { role: 'system', content: system },
+                { role: 'user', content: user }
+            ],
+            max_tokens: MAX_OUTPUT_TOKENS,
+            temperature: 0.1,
+            response_format: { type: 'json_object' },
+            chat_template_kwargs: { enable_thinking: false }
+        })) as { choices?: { message?: { content?: string | null } }[] };
+        return result.choices?.[0]?.message?.content ?? '';
+    },
+    // Workers Paid bills past the free allocation instead of failing, so imports have their own cap.
+    takeQuota: async () => {
+        const day = new Date().toISOString().slice(0, 10);
+        const used = await storage.get<{ day: string; count: number }>('imports');
+        const count = used?.day === day ? used.count : 0;
+        if (count >= DAILY_IMPORTS) return false;
+        await storage.put('imports', { day, count: count + 1 });
+        return true;
+    }
+});
 
 /** Bound request bodies before the SDK parses JSON. */
 async function limitRequestBody(request: Request): Promise<Request | Response> {
@@ -76,6 +114,7 @@ export class Memory extends DurableObject<Env> {
         const runtime: Runtime = {
             origin: new URL(request.url).origin,
             embed,
+            web: webDeps(this.ctx.storage),
             // Log-only unless MEMORY_GATE_MODE is "enforce". Without the key the gate fails open and logs it.
             gate: { jev: createJev(this.env.OPENCODE_GO_API_KEY), mode: gateMode(this.env.MEMORY_GATE_MODE) },
             // Usage counts are bookkeeping: a failure is logged and never reaches the caller.

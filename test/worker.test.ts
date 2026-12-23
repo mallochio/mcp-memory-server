@@ -5,6 +5,7 @@ import { Miniflare, Response } from 'miniflare';
 import { expect, it } from 'vitest';
 import { unstable_splitSqlQuery } from 'wrangler';
 import { z } from 'zod';
+import { DAILY_IMPORTS } from '../src/extract';
 import { runSweep } from '../src/sweep';
 import { EMBEDDING_MODEL } from '../src/vectors';
 import { scriptedJev } from './jev';
@@ -33,6 +34,11 @@ it('carries the signed-in viewer through the Durable Object into D1 without an M
         dev: { outboundService: { type: 'fetcher', handler(request) {
             if (request.url === 'https://github.com/login/oauth/access_token') return Response.json({ access_token: 'fixture' });
             if (request.url === 'https://api.github.com/user') return Response.json({ id: 42, login: 'alice' });
+            const url = new URL(request.url);
+            if (url.hostname === 'cloudflare-dns.com') {
+                return Response.json({ Answer: url.searchParams.get('type') === 'A' ? [{ type: 1, data: '93.184.216.34' }] : [] });
+            }
+            if (url.hostname === 'pages.example.com') return new Response('Plain public text. '.repeat(50), { headers: { 'content-type': 'text/plain' } });
             throw new Error('Unexpected outbound request');
         } } }
     }] });
@@ -85,7 +91,15 @@ it('carries the signed-in viewer through the Durable Object into D1 without an M
         { src: `${origin}/icon-512.png`, mimeType: 'image/png', sizes: ['512x512'] },
         { src: `${origin}/icon-64.png`, mimeType: 'image/png', sizes: ['64x64'] }
     ]);
-    expect((await rpc('tools/list', {})).tools).toHaveLength(9);
+    expect((await rpc('tools/list', {})).tools).toHaveLength(10);
+    // The Worker's own wiring refuses a private address before any request or model call.
+    expect(await rpc('tools/call', { name: 'remember_url', arguments: { url: 'https://127.0.0.1/' } })).toMatchObject({
+        isError: true, content: [{ text: 'That host is not a public web address.' }]
+    });
+    // With no AI binding every import fails at the model, and each still counts against the day's cap.
+    const importPage = async () => (await rpc('tools/call', { name: 'remember_url', arguments: { url: 'https://pages.example.com/a' } })).content[0].text;
+    for (let i = 0; i < DAILY_IMPORTS; i++) expect(await importPage()).toMatch(/model is unavailable/);
+    expect(await importPage()).toMatch(/imports a day is used up/);
     const call = async (name: string, args: object) => (await rpc('tools/call', { name, arguments: args })).structuredContent;
     const { id } = await call('remember', { topic: 'test', text: 'apples', kind: 'state' });
     expect((await call('get', { id })).note).toMatchObject({ created_by: 'alice', created_with: 'fixture', text: 'apples' });

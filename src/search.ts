@@ -8,6 +8,8 @@ import {
     DEFAULT_RESULTS,
     EXCERPT_LENGTH,
     filterConditions,
+    IMPORT_TAG,
+    IS_IMPORTED,
     IS_SUPERSEDED,
     MAX_RESULTS,
     META_COLUMNS,
@@ -52,7 +54,7 @@ export interface SearchOptions {
 }
 
 /** What similarNotes needs to know about the note it looks around: a saved note, or one about to be saved with id 0. */
-export type SimilarProbe = Pick<Note, 'id' | 'topic' | 'project' | 'scope' | 'supersedes'>;
+export type SimilarProbe = Pick<Note, 'id' | 'topic' | 'project' | 'scope' | 'supersedes' | 'tags'>;
 
 export interface RecallResult {
     notes: NotePreview[];
@@ -74,11 +76,14 @@ interface Filter {
     tag: string;
     includeSuperseded: boolean;
     exclude: number[];
+    /** true: only imports from the web; false: only other notes. Absent: both. */
+    imported?: boolean;
 }
 
 /** The condition every search applies to notes aliased n, before any ranking, limit, or count. */
 function where(filter: Filter, binds: unknown[]): string {
     const conditions = ['n.deleted_at IS NULL', scopeCondition(filter.scope), ...filterConditions(filter.project, filter.tag, binds)];
+    if (filter.imported !== undefined) conditions.push(filter.imported ? IS_IMPORTED : `NOT ${IS_IMPORTED}`);
     if (!filter.includeSuperseded) conditions.push(`NOT ${IS_SUPERSEDED}`);
     if (filter.exclude.length) {
         binds.push(JSON.stringify(filter.exclude));
@@ -250,7 +255,9 @@ export async function similarNotes(db: D1Database, note: SimilarProbe, vector: n
         project: '',
         tag: '',
         includeSuperseded: false,
-        exclude: [note.id, ...(note.supersedes != null ? [note.supersedes] : [])]
+        exclude: [note.id, ...(note.supersedes != null ? [note.supersedes] : [])],
+        // Like with like: a web page must not block or retire what the user said, nor the reverse.
+        imported: note.tags.includes(IMPORT_TAG)
     };
     let ids: number[];
     if (vector) {

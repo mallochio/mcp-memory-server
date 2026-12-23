@@ -17,6 +17,15 @@ export const MAX_RESULTS = 10;
 export const DEFAULT_RESULTS = 5;
 export const MAX_LIST = 50;
 export const EXCERPT_LENGTH = 320;
+/**
+ * Marks a note remember_url made from a web page. Such notes are other people's claims: the gate
+ * compares them only with each other, the sweep skips them, and they never replace a note the
+ * user or an agent wrote.
+ */
+export const IMPORT_TAG = 'url-import';
+const imported = (alias: string) => `EXISTS (SELECT 1 FROM json_each(${alias}.tags) WHERE value = '${IMPORT_TAG}')`;
+/** True for a note aliased n that remember_url made. */
+export const IS_IMPORTED = `(${imported('n')})`;
 const MAX_ACTIVE_NOTES = 5_000;
 /** State and log notes describe a moment. Past this age, reads flag them for checking. */
 const STALE_AFTER_DAYS = 30;
@@ -80,6 +89,8 @@ export interface NotePreview {
     truncated?: true;
     superseded_by?: number;
     caution?: string;
+    /** Present only on imports from the web: where the claims come from. */
+    source?: string;
 }
 
 export interface MetaRow {
@@ -263,7 +274,8 @@ export function previewFromRow(row: MetaRow, excerpt: string, textLength: number
         ...(personal ? { scope: PERSONAL } : {}),
         ...(textLength > EXCERPT_LENGTH ? { truncated: true as const } : {}),
         ...(row.superseded_by != null ? { superseded_by: row.superseded_by } : {}),
-        ...(caution ? { caution } : {})
+        ...(caution ? { caution } : {}),
+        ...(row.source && parseTags(row.tags).includes(IMPORT_TAG) ? { source: row.source } : {})
     };
 }
 
@@ -360,7 +372,8 @@ export async function insertNote(db: D1Database, viewer: Viewer, parsed: ParsedR
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
                  WHERE ?10 IS NULL OR EXISTS (
                      SELECT 1 FROM notes AS t
-                     WHERE t.id = ?10 AND t.deleted_at IS NULL AND t.scope = ?5)
+                     WHERE t.id = ?10 AND t.deleted_at IS NULL AND t.scope = ?5
+                       AND (NOT EXISTS (SELECT 1 FROM json_each(?4) WHERE value = '${IMPORT_TAG}') OR ${imported('t')}))
                  RETURNING id, topic, text, project, tags, scope, kind, decided_on, source, supersedes,
                      NULL AS superseded_by, created_at, created_by, created_with`
             )
@@ -373,7 +386,8 @@ export async function insertNote(db: D1Database, viewer: Viewer, parsed: ParsedR
         throw error;
     }
     if (!row) {
-        throw new UserError(`No active ${scope} note with id ${supersedes} to supersede; nothing was saved.`);
+        const limit = tags.includes(IMPORT_TAG) ? ' An imported page can only replace another import.' : '';
+        throw new UserError(`No active ${scope} note with id ${supersedes} to supersede; nothing was saved.${limit}`);
     }
     return { ...metaFromRow(row), text: row.text };
 }
@@ -391,7 +405,8 @@ export async function supersedeNote(db: D1Database, id: number, supersedes: numb
             .prepare(
                 `UPDATE notes SET supersedes = ?2
                  WHERE id = ?1 AND deleted_at IS NULL AND supersedes IS NULL AND ?2 < ?1
-                   AND EXISTS (SELECT 1 FROM notes AS t WHERE t.id = ?2 AND t.deleted_at IS NULL AND t.scope = notes.scope)
+                   AND EXISTS (SELECT 1 FROM notes AS t WHERE t.id = ?2 AND t.deleted_at IS NULL AND t.scope = notes.scope
+                       AND (NOT ${imported('notes')} OR ${imported('t')}))
                  RETURNING id, topic, supersedes`
             )
             .bind(id, supersedes)
@@ -404,7 +419,7 @@ export async function supersedeNote(db: D1Database, id: number, supersedes: numb
     }
     if (!row) {
         throw new UserError(
-            `Nothing changed. Note ${id} can replace note ${supersedes} only when both are active and in the same scope, ${id} is the newer one, and ${id} does not already replace another note.`
+            `Nothing changed. Note ${id} can replace note ${supersedes} only when both are active and in the same scope, ${id} is the newer one, and ${id} does not already replace another note. A page imported from the web can only replace another import.`
         );
     }
     return row;
@@ -550,7 +565,7 @@ export function formatPreview(note: NotePreview): string {
     const facts = [note.scope, note.kind, note.project, note.date, note.superseded_by != null && `SUPERSEDED by ${note.superseded_by}`, note.caution]
         .filter(Boolean)
         .join(', ');
-    return `[${note.id}] ${note.topic} (${facts})\n${note.excerpt}${note.truncated ? ` (get ${note.id} for the rest)` : ''}`;
+    return `[${note.id}] ${note.topic} (${facts})${note.source ? `\nsource: ${note.source}` : ''}\n${note.excerpt}${note.truncated ? ` (get ${note.id} for the rest)` : ''}`;
 }
 
 export function formatNote(note: Note): string {
