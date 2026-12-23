@@ -3,6 +3,7 @@
  * at, and the text and metadata of what was read. extract.ts turns that into a note.
  */
 
+import type { Jev } from './jev';
 import { UserError } from './notes';
 
 const MAX_REDIRECTS = 5;
@@ -22,6 +23,8 @@ export interface WebDeps {
     toMarkdown(bytes: ArrayBuffer, mimeType: string, url: string): Promise<string>;
     /** One model call that answers in JSON. */
     generate(system: string, user: string): Promise<string>;
+    /** Jev, which judges whether the text around a quote supports the point made from it. */
+    judge: Jev;
     /** Count one import against today's cap; false when it is used up. */
     takeQuota(): Promise<boolean>;
 }
@@ -97,6 +100,11 @@ export function parsePublicUrl(value: string): URL {
     return url;
 }
 
+/**
+ * A first refusal of names that point inward. It cannot bind fetch(), which looks the name up again: on a
+ * deployed Worker it is Cloudflare that refuses private, loopback, link-local, and internal addresses at
+ * connect time, on every request and so on every redirect hop. Runtimes without that get no remember_url.
+ */
 async function assertPublicHost(web: WebDeps, url: URL): Promise<void> {
     const addresses = await web.resolve(url.hostname).catch(() => {
         throw new UserError(`Could not look up ${url.hostname}.`);
@@ -445,7 +453,9 @@ export async function resolveHost(host: string, fetcher: typeof fetch = fetch): 
                 headers: { accept: 'application/dns-json' }
             });
             if (!response.ok) throw new Error(`DNS lookup answered HTTP ${response.status}`);
-            const body = (await response.json()) as { Answer?: { type: number; data: string }[] };
+            const body = (await response.json()) as { Status?: number; Answer?: { type: number; data: string }[] };
+            // Anything but NOERROR leaves this record type unchecked, so the other type's answers are not enough.
+            if (body.Status !== 0) throw new Error(`DNS lookup failed with status ${body.Status}`);
             // 1 is A and 28 is AAAA; CNAME records in the chain are skipped.
             return (body.Answer ?? []).filter(answer => answer.type === 1 || answer.type === 28).map(answer => answer.data);
         })

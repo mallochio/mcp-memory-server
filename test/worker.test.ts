@@ -36,7 +36,7 @@ it('carries the signed-in viewer through the Durable Object into D1 without an M
             if (request.url === 'https://api.github.com/user') return Response.json({ id: 42, login: 'alice' });
             const url = new URL(request.url);
             if (url.hostname === 'cloudflare-dns.com') {
-                return Response.json({ Answer: url.searchParams.get('type') === 'A' ? [{ type: 1, data: '93.184.216.34' }] : [] });
+                return Response.json({ Status: 0, Answer: url.searchParams.get('type') === 'A' ? [{ type: 1, data: '93.184.216.34' }] : [] });
             }
             if (url.hostname === 'pages.example.com') return new Response('Plain public text. '.repeat(50), { headers: { 'content-type': 'text/plain' } });
             throw new Error('Unexpected outbound request');
@@ -76,7 +76,7 @@ it('carries the signed-in viewer through the Durable Object into D1 without an M
     });
     const { access_token } = z.object({ access_token: z.string() }).parse(await token.json());
     const post = (body: string, headers = {}) => send('/mcp', {
-        method: 'POST', body, headers: { authorization: `Bearer ${access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers }
+        method: 'POST', body, headers: { authorization: `Bearer ${access_token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'cf-ray': 'test', ...headers }
     });
     expect((await post('{}', { origin: 'https://other.example' })).status).toBe(403);
     expect((await post('x'.repeat(1_000_001))).status).toBe(413);
@@ -92,6 +92,9 @@ it('carries the signed-in viewer through the Durable Object into D1 without an M
         { src: `${origin}/icon-64.png`, mimeType: 'image/png', sizes: ['64x64'] }
     ]);
     expect((await rpc('tools/list', {})).tools).toHaveLength(10);
+    // Without Cloudflare's edge in front nothing refuses private addresses at connect time, so there is no remember_url.
+    const unguarded = await post(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }), { 'cf-ray': '' });
+    expect(await unguarded.text()).not.toContain('remember_url');
     // The Worker's own wiring refuses a private address before any request or model call.
     expect(await rpc('tools/call', { name: 'remember_url', arguments: { url: 'https://127.0.0.1/' } })).toMatchObject({
         isError: true, content: [{ text: 'That host is not a public web address.' }]

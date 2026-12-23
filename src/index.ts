@@ -4,7 +4,7 @@ import { createMcpHandler, originValidationResponse } from '@modelcontextprotoco
 import { DAILY_IMPORTS, EXTRACT_MODEL, MAX_OUTPUT_TOKENS } from './extract';
 import { gateMode } from './gate-config';
 import { type AuthEnv, githubHandler, isAllowedId, type Props } from './github-auth';
-import { createJev } from './jev';
+import { createJev, type Jev } from './jev';
 import type { Viewer } from './notes';
 import { runSweep } from './sweep';
 import { buildServer, type Runtime } from './tools';
@@ -29,8 +29,17 @@ const embed: Embed = async texts => {
     return result.data;
 };
 
+/**
+ * remember_url fetches whatever link it is given, and only Cloudflare's network refuses private addresses
+ * at connect time (see web.ts). Local workerd does not, so there is no remember_url there. Cloudflare's
+ * edge marks each request it delivers with cf-ray.
+ */
+const guardsEgress = (request: Request) =>
+    Boolean(request.headers.get('cf-ray')) && !['localhost', '127.0.0.1', '[::1]'].includes(new URL(request.url).hostname);
+
 /** The Workers AI and network halves of remember_url. toMarkdown is free for HTML and PDF. */
-const webDeps = (storage: DurableObjectStorage): WebDeps => ({
+const webDeps = (storage: DurableObjectStorage, judge: Jev): WebDeps => ({
+    judge,
     fetch: (input, init) => fetch(input, init),
     resolve: host => resolveHost(host),
     toMarkdown: async (bytes, mimeType, url) => {
@@ -111,12 +120,13 @@ export class Memory extends DurableObject<Env> {
     async handle(request: Request, viewer: Viewer): Promise<Response> {
         const limited = await limitRequestBody(request);
         if (limited instanceof Response) return limited;
+        const jev = createJev(this.env.OPENCODE_GO_API_KEY);
         const runtime: Runtime = {
             origin: new URL(request.url).origin,
             embed,
-            web: webDeps(this.ctx.storage),
+            web: guardsEgress(request) ? webDeps(this.ctx.storage, jev) : undefined,
             // Log-only unless MEMORY_GATE_MODE is "enforce". Without the key the gate fails open and logs it.
-            gate: { jev: createJev(this.env.OPENCODE_GO_API_KEY), mode: gateMode(this.env.MEMORY_GATE_MODE) },
+            gate: { jev, mode: gateMode(this.env.MEMORY_GATE_MODE) },
             // Usage counts are bookkeeping: a failure is logged and never reaches the caller.
             defer: work =>
                 this.ctx.waitUntil(

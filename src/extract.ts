@@ -1,9 +1,11 @@
 /**
  * remember_url: turn a public page into a note. The model proposes points, each with a quote from
- * the text; a point whose quote is not there is dropped, and section and page references are
- * worked out from where the quote sits, so the model cannot invent either.
+ * the text; a point whose quote is not there, or whose surroundings do not support it (Jev judges
+ * that), is dropped. Section and page references are worked out from where the quote sits, so the
+ * model cannot invent them.
  */
 
+import { type JevResult, noulOf, type Question } from './jev';
 import { IMPORT_TAG, IS_IMPORTED, IS_SUPERSEDED, type ParsedRemember, parseRemember, type Scope, UserError } from './notes';
 import { findSecrets } from './secrets';
 import {
@@ -23,14 +25,19 @@ export const EXTRACT_MODEL = '@cf/zai-org/glm-4.7-flash';
 /** Most imports a day. A long English paper takes about 170 neurons, so even with every one retried this stays inside the free 10,000. */
 export const DAILY_IMPORTS = 20;
 export const MAX_OUTPUT_TOKENS = 2_000;
-/** About 20,000 tokens. A longer document is read at its start and end and labelled partial. */
+/** About 20,000 tokens. A longer document is read in excerpts and labelled partial. */
 export const MAX_MODEL_CHARS = 80_000;
-const TAIL_CHARS = 20_000;
+const MAX_PIECE = 6_000;
+const GAP = '\n[...]\n';
+/** Characters each side of a quote that the support check reads. */
+const PASSAGE_CONTEXT = 700;
+/** P(the passage supports the point) below this drops the point. */
+export const MIN_SUPPORT = 0.7;
 const MAX_POINTS = 4;
 const MAX_POINT = 320;
 const MAX_FOCUS = 300;
 const MIN_QUOTE = 24;
-const NOT_FOUND = 'Not found in the text read.';
+const NOT_FOUND = 'No supported point found in the text read.';
 
 const SECTIONS: Record<SourceKind, [key: string, heading: string, ask: string][]> = {
     paper: [
@@ -124,14 +131,32 @@ async function locate(db: D1Database, web: WebDeps, url: string, scope: Scope, r
 
 // ---- the model call --------------------------------------------------------------------------
 
-/** The text the model reads, and how much of the document that is. */
-function budget(text: string): { read: string; cut: boolean } {
-    if (text.length <= MAX_MODEL_CHARS) return { read: text, cut: false };
-    // Give up the reference list first; conclusions and limitations sit just before it.
+/** The text cut at its headings (a PDF has one a page), and long stretches again so that their length is sampled too. */
+const pieces = (text: string) => text.split(/(?=^#{1,6}\s)/m).flatMap(part => part.match(new RegExp(`[\\s\\S]{1,${MAX_PIECE}}`, 'g')) ?? []);
+
+/**
+ * The text the model reads. A document over the budget is excerpted all along its length: every piece gets
+ * an equal share from its start, and what short ones leave goes to the longer ones, so that methods and
+ * experiments in the middle are read and short sections such as limitations stay whole.
+ */
+function budget(text: string): { read: string; cut: number } {
+    if (text.length <= MAX_MODEL_CHARS) return { read: text, cut: 0 };
+    // Give up the reference list first.
     const references = Math.max(...[...text.matchAll(/\n(?:#+\s*)?References\s*(?:\n|\[1\])/g)].map(match => match.index), -1);
     const body = references > text.length / 2 ? text.slice(0, references) : text;
-    if (body.length <= MAX_MODEL_CHARS) return { read: body, cut: false };
-    return { read: `${body.slice(0, MAX_MODEL_CHARS - TAIL_CHARS)}\n\n[... middle left out ...]\n\n${body.slice(-TAIL_CHARS)}`, cut: true };
+    if (body.length <= MAX_MODEL_CHARS) return { read: body, cut: 0 };
+    const parts = pieces(body);
+    const take = parts.map(() => 0);
+    let left = MAX_MODEL_CHARS - parts.length * GAP.length;
+    parts
+        .map((_, i) => i)
+        .sort((a, b) => parts[a]!.length - parts[b]!.length)
+        .forEach((i, done) => {
+            take[i] = Math.max(0, Math.min(parts[i]!.length, Math.floor(left / (parts.length - done))));
+            left -= take[i]!;
+        });
+    const read = parts.map((part, i) => (take[i]! < part.length ? `${part.slice(0, take[i])}${GAP}` : part)).join('');
+    return { read, cut: take.reduce((total, n) => total + n, 0) };
 }
 
 function prompt(source: Source, read: string, focus: string): { system: string; user: string } {
@@ -143,8 +168,8 @@ Answer with one JSON object:
 "title" and "authors" are copied exactly from the document, or "" and [] when it does not show them.
 The keys of "sections" are:
 ${sections}
-Give at most ${MAX_POINTS} points a key. "point" is one concise sentence in your own words. "quote" is 8 to 30 consecutive words copied exactly from the document that support the point. Use only what the document says. When it says nothing for a key, give an empty list: do not guess or fill in from what you know.
-"relevance" is one or two sentences on how the document bears on the reader's focus, or "" when there is no focus or no bearing.`,
+Give at most ${MAX_POINTS} points a key. "point" is one concise sentence in your own words. "quote" is 8 to 30 consecutive words copied exactly from the document that support the point. Use only what the document says. A point claims no more than its quote and the text around it: keep their conditions, hedges, and negations. "[...]" marks text left out. When it says nothing for a key, give an empty list: do not guess or fill in from what you know.
+"relevance" is one or two sentences on how the points above bear on the reader's focus, adding no facts that are not in them, or "" when there is no focus or no bearing.`,
         user: `Reader's focus: ${focus || '(none)'}\n\n<document>\n${read}\n</document>`
     };
 }
@@ -185,9 +210,13 @@ async function draftNotes(web: WebDeps, system: string, user: string): Promise<D
 
 // ---- grounding -------------------------------------------------------------------------------
 
-/** Letters and digits only, so Markdown, line breaks, hyphenation, and glued PDF words do not matter. */
+/**
+ * Letters and digits only, so Markdown, line breaks, hyphenation, and glued PDF words do not matter. LaTeX
+ * font commands go too: a model quotes `d_{\text{model}}` as d_model.
+ */
 const squash = (text: string) =>
     text
+        .replace(/\\+(?:text(?:rm|it|bf|sf|tt)?|math(?:rm|bf|it|cal|sf|tt)|operatorname|boldsymbol)(?![a-z])/gi, '')
         .replace(/\]\([^)\n]*(?:"[^"\n]*")?\)/g, ']')
         .normalize('NFKC')
         .toLowerCase()
@@ -199,10 +228,12 @@ const oneLine = (value: unknown, max: number) =>
         .trim()
         .slice(0, max);
 
-/** The squashed text with the heading (or PDF page) each stretch of it sits under. */
-function index(text: string): { squashed: string; refAt(position: number): string } {
+/** The squashed text, and for a position in it the heading (or PDF page) above and the place in the original. */
+function index(text: string): { squashed: string; refAt(position: number): string; offsetAt(position: number): number } {
     let squashed = '';
+    let offset = 0;
     const marks: [number, string][] = [];
+    const lines: { start: number; offset: number; scale: number }[] = [];
     for (const line of text.split('\n')) {
         const heading = /^#{1,6}\s+(.*)/.exec(line)?.[1];
         if (heading) {
@@ -210,13 +241,32 @@ function index(text: string): { squashed: string; refAt(position: number): strin
             const name = oneLine(heading.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[\\*`]/g, ''), 80);
             marks.push([squashed.length, page ? `p. ${page}` : `§ ${name}`]);
         }
-        squashed += squash(line);
+        const letters = squash(line);
+        if (letters) lines.push({ start: squashed.length, offset, scale: line.length / letters.length });
+        squashed += letters;
+        offset += line.length + 1;
     }
-    return { squashed, refAt: position => marks.filter(([start]) => start <= position).at(-1)?.[1] ?? '' };
+    return {
+        squashed,
+        refAt: position => marks.filter(([start]) => start <= position).at(-1)?.[1] ?? '',
+        // Near enough within a long line: the passage around it is much wider than the error.
+        offsetAt: position => {
+            const line = lines.filter(({ start }) => start <= position).at(-1);
+            return line ? Math.round(line.offset + (position - line.start) * line.scale) : 0;
+        }
+    };
 }
 
-/** A point stands only when its quote is in the text and so is every figure it states. */
-function grounded(points: unknown, text: string, at: ReturnType<typeof index>, title: string): string[] {
+interface Point {
+    section: string;
+    point: string;
+    ref: string;
+    /** The document around the quote: what the point has to be supported by. */
+    passage: string;
+}
+
+/** A point is a candidate only when its quote is in the text and so is every figure it states. */
+function quoted(section: string, points: unknown, text: string, at: ReturnType<typeof index>): Point[] {
     if (!Array.isArray(points)) return [];
     return points.slice(0, MAX_POINTS).flatMap((item: { point?: unknown; quote?: unknown } | null) => {
         const point = oneLine(item?.point, MAX_POINT);
@@ -224,19 +274,56 @@ function grounded(points: unknown, text: string, at: ReturnType<typeof index>, t
         const position = quote.length >= MIN_QUOTE ? at.squashed.indexOf(quote) : -1;
         const figures = point.match(/\d+\.\d+|\d{2,}/g) ?? [];
         if (!point || position < 0 || !figures.every(figure => text.includes(figure))) return [];
-        const ref = at.refAt(position);
-        // The document's own title as a heading says nothing about where the quote is.
-        return [`- ${point}${ref && squash(ref.slice(2)) !== squash(title) ? ` [${ref}]` : ''}`];
+        const from = Math.max(0, at.offsetAt(position) - PASSAGE_CONTEXT);
+        const passage = text.slice(from, at.offsetAt(position + quote.length) + PASSAGE_CONTEXT);
+        return [{ section, point, ref: at.refAt(position), passage }];
     });
 }
 
-function coverageLabel(source: Source, cut: boolean): string {
-    if (source.coverage === 'abstract') return 'abstract only (the full paper was not read)';
-    if (source.coverage === 'landing') return 'partial: what the public page shows, not the whole document';
-    return cut ? `partial: the start and end of a long document (${MAX_MODEL_CHARS} of ${source.text.length} characters)` : 'full text';
+/**
+ * A real quote can sit under a conclusion it does not bear out, so Jev reads each point against the text
+ * around its quote. Points it does not find supported are dropped, and without an answer nothing is saved.
+ */
+async function supported(web: WebDeps, points: Point[]): Promise<Point[]> {
+    if (!points.length) return [];
+    const claims = Object.fromEntries(points.map(({ point, passage }, i) => [`c${i}`, { claim: point, passage }]));
+    const questions: Record<string, Question> = Object.fromEntries(
+        points.map(({ section }, i) => [
+            `c${i}`,
+            {
+                type: 'noul',
+                instructions:
+                    section === 'relevance'
+                        ? `\`claims.c${i}.claim\` says how a document bears on a reader's focus. Is every fact it states about the document in \`claims.c${i}.passage\`? Saying why those facts matter to the reader is allowed.`
+                        : `Is \`claims.c${i}.claim\` supported by \`claims.c${i}.passage\`? A faithful paraphrase or summary is supported. It is not supported when it widens the scope, drops a condition, hedge, or negation, reverses or strengthens the result, presents a hypothesis or other people's work as this document's finding, or draws a conclusion the passage does not.`
+            }
+        ])
+    );
+    let result: JevResult;
+    try {
+        result = await web.judge({ claims }, questions);
+    } catch (error) {
+        console.warn(JSON.stringify({ message: 'remember_url: the claim support check failed.', error: String(error) }));
+        throw new UserError('The claims could not be checked against the document because Jev is unavailable; nothing was saved.');
+    }
+    // NaN, an unanswered question, fails the comparison too.
+    return points.filter((_, i) => noulOf(result, `c${i}`) >= MIN_SUPPORT);
 }
 
-function composeNote(source: Source, draft: Draft, focus: string, cut: boolean, now: Date): { topic: string; text: string; coverage: string } {
+function coverageLabel(source: Source, cut: number): string {
+    if (source.coverage === 'abstract') return 'abstract only (the full paper was not read)';
+    if (source.coverage === 'landing') return 'partial: what the public page shows, not the whole document';
+    return cut ? `partial: excerpts spread across a long document (${cut} of ${source.text.length} characters)` : 'full text';
+}
+
+/** The relevance line may infer a use, but what it says about the document has to be in the kept points. */
+async function checkedRelevance(web: WebDeps, stated: string, kept: Point[]): Promise<string> {
+    const passage = kept.map(({ point }) => point).join('\n');
+    const passed = stated ? await supported(web, [{ section: 'relevance', point: stated, ref: '', passage }]) : [];
+    return passed.length ? stated : '';
+}
+
+async function composeNote(web: WebDeps, source: Source, draft: Draft, focus: string, cut: number, now: Date): Promise<{ topic: string; text: string; coverage: string }> {
     const head = squash(source.text.slice(0, 5_000));
     // Without page metadata, take the model's title and authors only as far as the opening text shows them.
     const shown = (value: unknown) => {
@@ -246,14 +333,17 @@ function composeNote(source: Source, draft: Draft, focus: string, cut: boolean, 
     const title = oneLine(source.title, 180) || shown(draft.title);
     const authors = source.authors.length ? source.authors : Array.isArray(draft.authors) ? draft.authors.map(shown).filter(Boolean) : [];
     const at = index(source.text);
-    let kept = 0;
+    const candidates = SECTIONS[source.kind].flatMap(([key]) => quoted(key, draft.sections?.[key], source.text, at));
+    const kept = await supported(web, candidates);
+    if (!kept.length) throw new UserError('No point could be traced to a quote that supports it, so nothing was saved.');
     const body = SECTIONS[source.kind].map(([key, heading]) => {
-        const points = grounded(draft.sections?.[key], source.text, at, title);
-        kept += points.length;
+        const points = kept
+            .filter(point => point.section === key)
+            // The document's own title as a heading says nothing about where the quote is.
+            .map(({ point, ref }) => `- ${point}${ref && squash(ref.slice(2)) !== squash(title) ? ` [${ref}]` : ''}`);
         return `${heading}:\n${points.length ? points.join('\n') : NOT_FOUND}`;
     });
-    if (!kept) throw new UserError('No point could be traced to a quote in the document, so nothing was saved.');
-    const relevance = focus ? oneLine(draft.relevance, 500) : '';
+    const relevance = focus ? await checkedRelevance(web, oneLine(draft.relevance, 500), kept) : '';
     const coverage = coverageLabel(source, cut);
     const list = authors.slice(0, 8).map(name => oneLine(name, 80));
     const lines = [
@@ -290,7 +380,7 @@ export async function importUrl(db: D1Database, web: WebDeps, input: ImportInput
     if (!(await web.takeQuota())) throw new UserError(`The limit of ${DAILY_IMPORTS} imports a day is used up; it resets at 00:00 UTC.`);
     const { system, user } = prompt(source, read, focus);
     const draft = await draftNotes(web, system, user);
-    const note = composeNote(source, draft, focus, cut, now);
+    const note = await composeNote(web, source, draft, focus, cut, now);
     const parsed = parseRemember({ ...request, topic: note.topic, text: note.text, source: source.canonical, supersedes: input.supersedes ?? found.replaces });
     return { parsed, coverage: note.coverage };
 }

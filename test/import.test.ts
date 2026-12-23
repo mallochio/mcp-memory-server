@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { DAILY_IMPORTS, MAX_MODEL_CHARS } from '../src/extract';
-import { publicAddress, type WebDeps } from '../src/web';
+import type { Jev } from '../src/jev';
+import { publicAddress, resolveHost, type WebDeps } from '../src/web';
 import { connect } from './connect';
-import { scriptedJev } from './jev';
+import { downJev, scriptedJev } from './jev';
 
 const METHOD = 'We train a contrastive encoder with hard negative mining on paired sentences.';
 const FINDING = 'The encoder reaches 71.3 accuracy on the held out retrieval benchmark.';
@@ -37,8 +38,18 @@ interface Page {
 
 const html = (body: string): Page => ({ body, type: 'text/html' });
 
+/** A Jev that finds every claim supported, except those holding one of these words. */
+const judging =
+    (...unsupported: string[]): Jev =>
+    async (state, questions) => {
+        const { claims } = state as { claims: Record<string, { claim: string }> };
+        const answers = Object.keys(questions).map(id => [id, { type: 'noul' as const, noul: unsupported.some(word => claims[id]!.claim.includes(word)) ? 0.1 : 0.9 }]);
+        return { model: 'jev-test', answers: Object.fromEntries(answers), inputTokens: 1, latencyMs: 1, costUSD: 0 };
+    };
+const supportsAll = judging();
+
 /** A pretend web and model. toMarkdown returns the page body as it is, so pages are written in Markdown. */
-function fakeWeb(pages: Record<string, Page>, options: { draft?: unknown; answers?: string[]; addresses?: Record<string, string[]>; quota?: number } = {}) {
+function fakeWeb(pages: Record<string, Page>, options: { draft?: unknown; answers?: string[]; addresses?: Record<string, string[]>; quota?: number; judge?: Jev } = {}) {
     const requested: string[] = [];
     const prompts: string[] = [];
     let quota = options.quota ?? DAILY_IMPORTS;
@@ -56,7 +67,8 @@ function fakeWeb(pages: Record<string, Page>, options: { draft?: unknown; answer
             prompts.push(user);
             return options.answers?.shift() ?? JSON.stringify(options.draft ?? DRAFT);
         },
-        takeQuota: async () => quota-- > 0
+        takeQuota: async () => quota-- > 0,
+        judge: options.judge ?? supportsAll
     };
     return { web, requested, prompts };
 }
@@ -86,7 +98,7 @@ describe('remember_url', () => {
         // An invented figure, an invented quote, and a section the model said nothing about.
         expect(text).not.toContain('99.9');
         expect(text).not.toContain('every baseline');
-        expect(text).toContain('Limitations:\nNot found in the text read.');
+        expect(text).toContain('Limitations:\nNo supported point found in the text read.');
         expect(text).toContain("Relevance to the focus (the model's inference, not the authors' claim): Could help rank notes.");
 
         const recalled = await call('recall', { query: 'contrastive encoder hard negative mining' });
@@ -130,6 +142,67 @@ describe('remember_url', () => {
         expect(prompts[0]).not.toContain(FINDING);
         const direct = await call('remember_url', { url: `${landing}?utm_source=feed` });
         expect(direct.structuredContent).toMatchObject({ already_saved: true, id: saved.structuredContent?.id });
+    });
+
+    it('drops a point whose real quote does not bear out its conclusion, and saves nothing when Jev is down', async () => {
+        const url = 'https://blog.example.com/trial';
+        const quote = 'In our small pilot the drug reduced symptoms in mice over two weeks.';
+        const page = { [url]: html(`${FILLER}\n${quote} We did not test it in people.\n${FILLER}`) };
+        const draft = {
+            sections: {
+                main_points: [
+                    { point: 'The drug cures the disease in people.', quote },
+                    { point: 'A small pilot saw fewer symptoms in mice.', quote }
+                ]
+            }
+        };
+        const seen: unknown[] = [];
+        const judge = judging('cures');
+        const recording: Jev = (state, questions) => {
+            seen.push(state);
+            return judge(state, questions);
+        };
+        const { web } = fakeWeb(page, { draft, judge: recording });
+        const { call } = connect({ web });
+        const saved = await call('remember_url', { url });
+        const note = (await call('get', { id: saved.structuredContent?.id })).structuredContent?.note as { text: string };
+        expect(note.text).toContain('fewer symptoms in mice');
+        expect(note.text).not.toContain('cures');
+        // Jev reads what surrounds the quote, not the quote alone.
+        expect(JSON.stringify(seen[0])).toContain('We did not test it in people.');
+
+        const down = connect({ web: fakeWeb(page, { draft, judge: downJev }).web });
+        expect((await down.call('remember_url', { url })).content[0]!.text).toMatch(/Jev is unavailable; nothing was saved/);
+        expect((await down.call('list', {})).structuredContent?.notes).toEqual([]);
+    });
+
+    it('reads the method and experiments in the middle of a long paper, keeps short sections whole, and says it is partial', async () => {
+        const url = 'https://blog.example.com/paper';
+        const long = (name: string) => `## ${name}\n${name} opens here. ${FILLER.repeat(30)}`;
+        const limitations = `## Limitations\n${'Only English text was evaluated. '.repeat(5)}The last limitation is latency.`;
+        const body = ['Introduction', 'Related work', 'Method', 'Experiments', 'Discussion'].map(long).join('\n');
+        const text = `${body}\n${limitations}\n## References\n[1] Unread.`;
+        const { web, prompts } = fakeWeb({ [url]: html(text) }, { draft: { sections: { main_points: [{ point: 'It opens the method.', quote: `Method opens here. ${FILLER.slice(0, 60)}` }] } } });
+        const { call } = connect({ web });
+        const saved = await call('remember_url', { url });
+        expect(saved.structuredContent?.coverage).toMatch(/^partial: excerpts spread across/);
+        for (const part of ['Method opens here.', 'Experiments opens here.', 'The last limitation is latency.']) expect(prompts[0]).toContain(part);
+        expect(prompts[0]).not.toContain('Unread.');
+        expect(prompts[0]!.length).toBeLessThan(MAX_MODEL_CHARS + 500);
+    });
+
+    it('matches a quote of a formula written without its LaTeX font commands', async () => {
+        const url = 'https://blog.example.com/math';
+        const quote = 'The keys and queries have dimension d_model in every layer.';
+        const source = quote.replace('d_model', 'd\\_{\\text{model}}');
+        const { web } = fakeWeb({ [url]: html(`${FILLER}\n${source}`) }, { draft: { sections: { main_points: [{ point: 'Keys and queries share the model dimension.', quote }] } } });
+        expect((await connect({ web }).call('remember_url', { url })).isError).toBeUndefined();
+    });
+
+    it('fails a DNS lookup that answers with an error for one record type', async () => {
+        const fetcher = (async input =>
+            Response.json(String(input).endsWith('type=A') ? { Status: 0, Answer: [{ type: 1, data: '93.184.216.34' }] } : { Status: 2 })) as typeof fetch;
+        await expect(resolveHost('example.com', fetcher)).rejects.toThrow(/status 2/);
     });
 
     it('reads only part of a very long page and says so', async () => {
