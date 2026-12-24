@@ -114,12 +114,46 @@ const mcpApi = {
     }
 };
 
+/**
+ * The shape of a D1 bookmark, e.g. 00000085-0000024c-00004c6d-8e61117bf38d7adb71b934ebbf891683.
+ * Bookmarks sort oldest to newest as strings (developers.cloudflare.com/d1/reference/time-travel/).
+ */
+const BOOKMARK = /^[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{32}$/;
+const BOOKMARK_KEY = 'd1-bookmark';
+const storedBookmark = (value: unknown) => (typeof value === 'string' && BOOKMARK.test(value) ? value : null);
+
 // Keep SDK schema construction, note scans and vector scoring off the Free HTTP Worker's 10 ms budget.
 // D1 remains the only source of notes. Never share a server or viewer across requests.
 export class Memory extends DurableObject<Env> {
+    /**
+     * The newest D1 bookmark this user's requests have seen. Each request starts its D1 session from
+     * it, so with read replication on a replica still answers with the user's own earlier writes.
+     * It is kept in storage too, so eviction does not lose it; anything there that is not a
+     * bookmark is ignored.
+     */
+    #bookmark = storedBookmark(this.ctx.storage.kv.get(BOOKMARK_KEY));
+    #saving: ReturnType<typeof setTimeout> | undefined;
+
+    /** Moves the bookmark forward only: concurrent requests in this object can finish in any order. */
+    #keep(session: D1DatabaseSession) {
+        const bookmark = session.getBookmark();
+        if (!bookmark || (this.#bookmark && bookmark <= this.#bookmark)) return;
+        this.#bookmark = bookmark;
+        // Requests use the copy in memory, so the write happens after the current response part is
+        // sent, once for any number of updates, and no response waits for it to be confirmed.
+        this.#saving ??= setTimeout(() => {
+            this.#saving = undefined;
+            void this.ctx.storage.put(BOOKMARK_KEY, this.#bookmark, { allowUnconfirmed: true });
+        }, 0);
+    }
+
     async handle(request: Request, viewer: Viewer): Promise<Response> {
         const limited = await limitRequestBody(request);
         if (limited instanceof Response) return limited;
+        // Without read replication every session query goes to the primary, as env.DB's do.
+        const session = this.env.DB.withSession(this.#bookmark ?? 'first-unconstrained');
+        // The tools only call prepare() and batch(), which a session has; it lacks exec() and dump().
+        const db = session as unknown as D1Database;
         const jev = createJev(this.env.OPENCODE_GO_API_KEY);
         const runtime: Runtime = {
             origin: new URL(request.url).origin,
@@ -130,16 +164,34 @@ export class Memory extends DurableObject<Env> {
             // Usage counts are bookkeeping: a failure is logged and never reaches the caller.
             defer: work =>
                 this.ctx.waitUntil(
-                    work.catch(error => console.warn(JSON.stringify({ message: 'Deferred work failed.', error: String(error) })))
+                    work
+                        .then(() => this.#keep(session))
+                        .catch(error => console.warn(JSON.stringify({ message: 'Deferred work failed.', error: String(error) })))
                 )
         };
         // A fresh McpServer per request, acting as this user and app; no session state is kept.
         // 2025-era clients are served by the SDK's stateless fallback (no session id; GET/DELETE answer 405).
-        const mcp = createMcpHandler(() => buildServer(this.env.DB, viewer, runtime), { legacy: 'stateless' });
-        return mcp.fetch(limited);
+        const mcp = createMcpHandler(() => buildServer(db, viewer, runtime), { legacy: 'stateless' });
+        const response = await mcp.fetch(limited);
+        // The body can stream after fetch() returns, so the bookmark is taken before each part of it
+        // is sent: a client never sees a result before its writes are in the bookmark.
+        if (!response.body) {
+            this.#keep(session);
+            return response;
+        }
+        const body = response.body.pipeThrough(
+            new TransformStream({
+                transform: (chunk, controller) => {
+                    this.#keep(session);
+                    controller.enqueue(chunk);
+                },
+                flush: () => this.#keep(session)
+            })
+        );
+        return new Response(body, response);
     }
 
-    /** Run here for the Durable Object's CPU budget. */
+    /** Run here for the Durable Object's CPU budget. It uses env.DB, so it always reads the primary. */
     sweep() {
         return runSweep(this.env.DB, createJev(this.env.OPENCODE_GO_API_KEY), new Date(), this.env.MEMORY_SWEEP_MODE);
     }

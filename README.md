@@ -97,9 +97,11 @@ The GitHub token is used once to read the user's login and ID and is not stored.
 | `MEMORY_GATE_MODE` | var | `enforce` (as deployed) or `log-only` |
 | `AI` | Workers AI binding | Embeds notes and queries with `@cf/baai/bge-small-en-v1.5`; for `remember_url`, converts pages and PDFs to text and extracts notes |
 | `assets` | Static assets (`public/`) | The server icons (`icon-512.png`, `icon-64.png`), served without sign-in and listed in `icons` of the initialize response |
-| `MEMORY` | SQLite-backed Durable Object | Runs the MCP SDK and note operations after authentication, one object per GitHub ID. No notes or sessions are stored in the object. |
+| `MEMORY` | SQLite-backed Durable Object | Runs the MCP SDK and note operations after authentication, one object per GitHub ID. No notes or MCP sessions are stored in the object; it keeps the day's import count and the latest D1 bookmark. |
 
 The HTTP Worker checks OAuth, the GitHub allowlist and Origin before dispatching to `Memory`. This keeps SDK setup, cleanup scans and vector scoring out of the [Free HTTP CPU budget](https://developers.cloudflare.com/workers/platform/limits/). Each accepted MCP request also uses the account's [Durable Object allowance](https://developers.cloudflare.com/durable-objects/platform/pricing/). The first deployment adds the SQLite class via the `v1` migration. Keep the existing D1 and KV bindings. `npm test` uses local workerd and a mock GitHub provider; it does not enforce production CPU quotas.
+
+Each request to `Memory` runs its D1 queries in one [D1 session](https://developers.cloudflare.com/d1/best-practices/read-replication/) that starts from the newest bookmark the object has seen, so the owner always reads their own earlier writes. While the database's read replication is off, every query goes to the primary, as before. Turning it on (D1 → `mcp-memory` → Settings → Enable Read Replication, or `"read_replication": {"mode": "auto"}` through the API) lets reads use a replica near the object instead of crossing to the primary's region.
 
 There's no URL to configure: every token is bound to the address the request came in on (`https://mcp-memory.<subdomain>.workers.dev/mcp` once deployed, `http://localhost:8787/mcp` under `npm run dev`). `wrangler.jsonc` holds no database or namespace ids, because the first deploy creates both.
 
