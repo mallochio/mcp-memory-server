@@ -172,15 +172,21 @@ async function readBody(url: URL, response: Response): Promise<Fetched> {
 /** GET with every redirect hop checked before it is requested. No cookies or credentials are sent. */
 async function fetchPublic(web: WebDeps, start: string, accept = 'text/html,application/pdf;q=0.9,text/plain;q=0.8'): Promise<Fetched> {
     let url = parsePublicUrl(start);
-    const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
-    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-        const response = await request(web, url, accept, signal);
-        const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
-        if (!location) return readBody(url, response);
-        await response.body?.cancel();
-        url = parsePublicUrl(new URL(location, url).href);
+    // Cleared once the body is read: an AbortSignal.timeout stays pending and keeps the Durable Object call open.
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')), FETCH_TIMEOUT_MS);
+    try {
+        for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            const response = await request(web, url, accept, timeout.signal);
+            const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
+            if (!location) return await readBody(url, response);
+            await response.body?.cancel();
+            url = parsePublicUrl(new URL(location, url).href);
+        }
+        throw new UserError(`More than ${MAX_REDIRECTS} redirects.`);
+    } finally {
+        clearTimeout(timer);
     }
-    throw new UserError(`More than ${MAX_REDIRECTS} redirects.`);
 }
 
 // ---- which work a link points at -------------------------------------------------------------

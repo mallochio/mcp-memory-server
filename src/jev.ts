@@ -62,34 +62,41 @@ export function createJev(apiKey: string | undefined, fetcher: typeof fetch = fe
         const now = new Date();
         const model = jevModel(now);
         const started = Date.now();
-        let response: Response;
+        // Cleared once the answer is read: an AbortSignal.timeout stays pending and keeps the Durable Object call open.
+        const timeout = new AbortController();
+        const timer = setTimeout(() => timeout.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError')), JEV.timeoutMs);
         try {
-            response = await fetcher(JEV.endpoint, {
-                method: 'POST',
-                headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'user-agent': 'mcp-memory/1.0' },
-                body: JSON.stringify({ model, state, questions }),
-                signal: AbortSignal.timeout(JEV.timeoutMs)
-            });
-        } catch (error) {
-            throw new JevUnavailable(`Jev request failed: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`);
+            let response: Response;
+            try {
+                response = await fetcher(JEV.endpoint, {
+                    method: 'POST',
+                    headers: { authorization: `Bearer ${apiKey}`, 'content-type': 'application/json', 'user-agent': 'mcp-memory/1.0' },
+                    body: JSON.stringify({ model, state, questions }),
+                    signal: timeout.signal
+                });
+            } catch (error) {
+                throw new JevUnavailable(`Jev request failed: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`);
+            }
+            if (!response.ok) {
+                throw new JevUnavailable(`Jev returned HTTP ${response.status}: ${(await response.text().catch(() => '')).slice(0, 300)}`);
+            }
+            const body = (await response.json().catch(() => null)) as {
+                model?: string;
+                answers?: Record<string, Answer>;
+                usage?: { input_tokens?: number; opencode?: { list_cost?: number } };
+            } | null;
+            if (!body?.answers) throw new JevUnavailable('Jev returned no answers');
+            const inputTokens = Number(body.usage?.input_tokens ?? 0);
+            return {
+                model: String(body.model ?? model),
+                answers: body.answers,
+                inputTokens,
+                latencyMs: Date.now() - started,
+                // OpenCode reports the list price it counted; otherwise tokens times price.
+                costUSD: Number(body.usage?.opencode?.list_cost ?? listCost(model, inputTokens, now))
+            };
+        } finally {
+            clearTimeout(timer);
         }
-        if (!response.ok) {
-            throw new JevUnavailable(`Jev returned HTTP ${response.status}: ${(await response.text().catch(() => '')).slice(0, 300)}`);
-        }
-        const body = (await response.json().catch(() => null)) as {
-            model?: string;
-            answers?: Record<string, Answer>;
-            usage?: { input_tokens?: number; opencode?: { list_cost?: number } };
-        } | null;
-        if (!body?.answers) throw new JevUnavailable('Jev returned no answers');
-        const inputTokens = Number(body.usage?.input_tokens ?? 0);
-        return {
-            model: String(body.model ?? model),
-            answers: body.answers,
-            inputTokens,
-            latencyMs: Date.now() - started,
-            // OpenCode reports the list price it counted; otherwise tokens times price.
-            costUSD: Number(body.usage?.opencode?.list_cost ?? listCost(model, inputTokens, now))
-        };
     };
 }
