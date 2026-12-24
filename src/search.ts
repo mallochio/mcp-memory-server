@@ -109,7 +109,7 @@ interface RankRow {
  * word is. Counting the notes a search covers would read every one of them on each recall, and D1
  * bills and caps rows read; the highest id costs one row and is close enough for a weight.
  */
-async function keywordMatches(db: D1Database, words: string[], phrase: string[], filter: Filter): Promise<{ matches: KeywordMatch[]; total: number }> {
+function keywordQuery(db: D1Database, words: string[], phrase: string[], filter: Filter): D1PreparedStatement {
     const binds: unknown[] = [words.map(wordQuery).join(' OR ')];
     const conditions = where(filter, binds);
     const contains = (ftsQuery: string) => {
@@ -118,7 +118,7 @@ async function keywordMatches(db: D1Database, words: string[], phrase: string[],
     };
     const bits = words.map((word, index) => `${contains(wordQuery(word))} * ${2 ** index}`).join(' + ');
     const asPhrase = phrase.length > 1 ? contains(`"${phrase.join(' ')}"`) : '0';
-    const { results } = await db
+    return db
         .prepare(
             `SELECT n.id, bm25(notes_fts, 2.0, 1.0, 1.5, 1.5) AS bm, ${bits} AS bits, ${asPhrase} AS phrase, ${RANK_COLUMNS},
                  (SELECT max(id) FROM notes) AS total
@@ -126,8 +126,12 @@ async function keywordMatches(db: D1Database, words: string[], phrase: string[],
              JOIN notes AS n ON n.id = notes_fts.rowid
              WHERE notes_fts MATCH ?1 AND ${conditions}`
         )
-        .bind(...binds)
-        .all<RankRow & { bm: number; bits: number; phrase: number; total: number }>();
+        .bind(...binds);
+}
+
+type KeywordRow = RankRow & { bm: number; bits: number; phrase: number; total: number };
+
+function keywordMatches(results: KeywordRow[]): { matches: KeywordMatch[]; total: number } {
     return {
         matches: results.map(row => ({
             id: row.id,
@@ -142,21 +146,35 @@ async function keywordMatches(db: D1Database, words: string[], phrase: string[],
     };
 }
 
-/** The newest MAX_VECTORS notes that have an embedding, each scored against `vector`. */
-async function semanticMatches(db: D1Database, vector: number[], filter: Filter): Promise<SemanticMatch[]> {
+/**
+ * The newest MAX_VECTORS notes that have an embedding. Reading them does not need the query's
+ * vector, so recall fetches them while the query is being embedded.
+ *
+ * A project or the personal scope keeps few notes: once most notes have a vector, walking notes
+ * and looking up their vectors reads fewer rows (6,403 rather than 9,931 for a project at 5,000
+ * notes). Otherwise walking note_vectors newest first reads far fewer (2,467 rather than 14,497).
+ */
+function vectorQuery(db: D1Database, filter: Filter): D1PreparedStatement {
     const binds: unknown[] = [EMBEDDING_MODEL];
     const conditions = where(filter, binds);
-    const { results } = await db
+    const [from, order] = filter.project || filter.scope === 'personal'
+        ? ['note_vectors AS v JOIN notes AS n ON n.id = v.note_id', 'n.id']
+        : ['note_vectors AS v CROSS JOIN notes AS n ON n.id = v.note_id', 'v.note_id'];
+    return db
         .prepare(
             `SELECT n.id, v.vector, ${RANK_COLUMNS}
-             FROM note_vectors AS v
-             JOIN notes AS n ON n.id = v.note_id
+             FROM ${from}
              WHERE v.model = ?1 AND ${conditions}
-             ORDER BY n.id DESC
+             ORDER BY ${order} DESC
              LIMIT ${MAX_VECTORS}`
         )
-        .bind(...binds)
-        .all<RankRow & { vector: string }>();
+        .bind(...binds);
+}
+
+type VectorRow = RankRow & { vector: string };
+
+/** Each row of vectorQuery scored against `vector`. */
+function semanticMatches(results: VectorRow[], vector: number[]): SemanticMatch[] {
     const similarity = similarityTo(vector);
     return results.map(row => ({
         id: row.id,
@@ -227,8 +245,11 @@ export async function recallNotes(db: D1Database, input: RecallInput, options: S
         exclude: []
     };
 
-    const [keyword, queryVector] = await Promise.all([keywordMatches(db, words, allWords(query), filter), tryEmbed(options.embed, [query])]);
-    const semantic = queryVector ? await semanticMatches(db, queryVector[0]!, filter) : [];
+    // One D1 round trip for both searches, while the query is embedded. When embedding fails the vectors go unused.
+    const searches = [keywordQuery(db, words, allWords(query), filter), ...(options.embed ? [vectorQuery(db, filter)] : [])];
+    const [[keywordRows, vectorRows], queryVector] = await Promise.all([db.batch(searches), tryEmbed(options.embed, [query])]);
+    const keyword = keywordMatches(keywordRows!.results as KeywordRow[]);
+    const semantic = queryVector && vectorRows ? semanticMatches(vectorRows.results as VectorRow[], queryVector[0]!) : [];
     const ranked = rankMatches(keyword.matches, semantic, words.length, keyword.total, options.tuning);
     const shown = input.include_weak ? ranked : ranked.filter(match => match.strong);
     return {
@@ -261,7 +282,7 @@ export async function similarNotes(db: D1Database, note: SimilarProbe, vector: n
     };
     let ids: number[];
     if (vector) {
-        const semantic = await semanticMatches(db, vector, filter);
+        const semantic = semanticMatches((await vectorQuery(db, filter).all<VectorRow>()).results, vector);
         ids = semantic
             .filter(match => match.similarity >= tuning.similarNote)
             .sort((a, b) => b.similarity - a.similarity)
@@ -270,7 +291,7 @@ export async function similarNotes(db: D1Database, note: SimilarProbe, vector: n
         const words = queryWords(note.topic);
         // One shared word says little: "Deploy" would match every note about deploying.
         if (words.length < 2) return [];
-        const keyword = await keywordMatches(db, words, allWords(note.topic), filter);
+        const keyword = keywordMatches((await keywordQuery(db, words, allWords(note.topic), filter).all<KeywordRow>()).results);
         ids = rankMatches(keyword.matches, [], words.length, keyword.total, tuning)
             .filter(match => (match.coverage ?? 0) >= tuning.similarCoverage)
             .map(match => match.id);
