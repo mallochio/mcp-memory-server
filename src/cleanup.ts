@@ -39,7 +39,8 @@ interface Scanned {
     project: string;
     topic?: string; // omitted when the topic itself looks like a secret
     hash: string;
-    words: Set<string>;
+    /** Ids of its distinct words, in the order they first appear. */
+    words: Uint32Array;
     negations: string;
     linked: Set<number>; // the note it replaces, so a replacement isn't reported as a near-duplicate
 }
@@ -91,7 +92,21 @@ function unusedNote(row: Row, topic: string | undefined, now: Date): UnusedNote 
     return { id: row.id, project: row.project, ...(topic != null ? { topic } : {}), date: row.created_at.slice(0, 10), uses: row.uses };
 }
 
-async function scanRow(row: Row): Promise<{ note: Scanned; secret?: SecretFinding }> {
+/** Ids of the distinct words of `text`, in order of first appearance. `dictionary` gives each word one id for the whole scan. */
+function wordIds(text: string, dictionary: Map<string, number>): Uint32Array {
+    const ids = new Set<number>();
+    for (const word of text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
+        let id = dictionary.get(word);
+        if (id === undefined) {
+            id = dictionary.size;
+            dictionary.set(word, id);
+        }
+        ids.add(id);
+    }
+    return Uint32Array.from(ids);
+}
+
+async function scanRow(row: Row, dictionary: Map<string, number>): Promise<{ note: Scanned; secret?: SecretFinding }> {
     const fields = Object.entries({ topic: row.topic, text: row.text, project: row.project, tags: row.tags, source: row.source });
     const found = fields.map(([field, value]) => [field, findSecrets(value)] as const).filter(([, kinds]) => kinds.length);
     const note: Scanned = {
@@ -100,7 +115,7 @@ async function scanRow(row: Row): Promise<{ note: Scanned; secret?: SecretFindin
         project: row.project,
         ...(found.some(([field]) => field === 'topic') ? {} : { topic: row.topic }),
         hash: await sha256(canonical(row.text)),
-        words: new Set(`${row.topic} ${row.text}`.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []),
+        words: wordIds(`${row.topic} ${row.text}`, dictionary),
         negations: negations(row.text),
         linked: new Set(row.supersedes != null ? [row.supersedes] : [])
     };
@@ -119,6 +134,7 @@ async function scanNotes(db: D1Database, scope: ScopeFilter, project: string, no
     const scanned: Scanned[] = [];
     const secrets: SecretFinding[] = [];
     const unused: UnusedNote[] = [];
+    const dictionary = new Map<string, number>();
     for (let after = 0; ; ) {
         const binds: unknown[] = [after];
         const conditions = ['n.id > ?1', 'n.deleted_at IS NULL', scopeCondition(scope)];
@@ -137,69 +153,130 @@ async function scanNotes(db: D1Database, scope: ScopeFilter, project: string, no
             .bind(...binds)
             .all<Row>();
         for (const row of results) {
-            const { note, secret } = await scanRow(row);
+            const { note, secret } = await scanRow(row, dictionary);
             scanned.push(note);
             if (secret) secrets.push(secret);
             const stale = unusedNote(row, note.topic, now);
             if (stale) unused.push(stale);
         }
-        if (results.length < PAGE) return { scanned, secrets, unused };
+        if (results.length < PAGE) return { scanned, secrets, unused, words: dictionary.size };
         after = results[results.length - 1]!.id;
     }
 }
 
-/** Jaccard similarity of two word sets, or 0 when their sizes alone rule out reaching NEAR_THRESHOLD. */
-function similarity(a: Set<string>, b: Set<string>): number {
-    const [small, large] = a.size <= b.size ? [a, b] : [b, a];
-    if (small.size < NEAR_THRESHOLD * large.size) return 0;
+/**
+ * Jaccard similarity of a note's words and `other`, or 0 once it cannot reach NEAR_THRESHOLD.
+ * `marked[word]` is nonzero for the note's words; `size` is how many it has.
+ */
+function similarity(size: number, other: Uint32Array, marked: Int32Array): number {
+    // J >= t exactly when shared >= t (|a| + |b|) / (1 + t). Stop when the words left cannot get there.
+    const needed = (NEAR_THRESHOLD * (size + other.length)) / (1 + NEAR_THRESHOLD) - 1e-9;
     let shared = 0;
-    for (const word of small) if (large.has(word)) shared++;
-    return shared / (small.size + large.size - shared);
+    for (let i = 0; i < other.length; i++) {
+        if (marked[other[i]!]) shared++;
+        else if (shared + other.length - i - 1 < needed) return 0;
+    }
+    return shared / (size + other.length - shared);
+}
+
+/** Whether word set sizes alone rule out reaching NEAR_THRESHOLD. */
+const sizesApart = (a: number, b: number) => Math.min(a, b) < NEAR_THRESHOLD * Math.max(a, b);
+
+type Postings = Map<number, Scanned[]>;
+
+/** For each scope, the notes containing each word, in id order. */
+function buildPostings(scanned: Scanned[]): Map<string, Postings> {
+    const byScope = new Map<string, Postings>();
+    for (const note of scanned) {
+        const postings = byScope.get(note.group) ?? new Map<number, Scanned[]>();
+        byScope.set(note.group, postings);
+        for (const word of note.words) {
+            const list = postings.get(word);
+            if (list) list.push(note);
+            else postings.set(word, [note]);
+        }
+    }
+    return byScope;
+}
+
+/**
+ * Later notes sharing an uncommon word with `note` whose size allows NEAR_THRESHOLD. Prefix filter: a
+ * pair reaching it shares at least ceil(t |note|) words, so at least k = ceil(t |note|) - (common words
+ * of note) uncommon ones, and the partner is in one of any |uncommon| - k + 1 of the uncommon lists.
+ * The shortest are cheapest. With k <= 1 all are read.
+ */
+function candidatesOf(note: Scanned, postings: Postings): Set<Scanned> {
+    const size = note.words.length;
+    const uncommon: Scanned[][] = [];
+    for (const word of note.words) {
+        const list = postings.get(word)!;
+        if (list.length <= MAX_POSTINGS) uncommon.push(list);
+    }
+    const k = Math.ceil(NEAR_THRESHOLD * size - 1e-9) - (size - uncommon.length);
+    const lists = k > 1 ? uncommon.sort((a, b) => a.length - b.length).slice(0, uncommon.length - k + 1) : uncommon;
+    const candidates = new Set<Scanned>();
+    for (const list of lists) for (const other of list) if (other.id > note.id && !sizesApart(size, other.words.length)) candidates.add(other);
+    return candidates;
+}
+
+/**
+ * The position in `note` of the first uncommon word `other` shares: reading every uncommon list in
+ * word order meets `other` there first, which is the order ties keep.
+ */
+function firstMet(other: Scanned, marked: Int32Array, postings: Postings): number {
+    let at = Number.MAX_SAFE_INTEGER;
+    for (const word of other.words) {
+        const position = marked[word]! - 1;
+        if (position >= 0 && position < at && postings.get(word)!.length <= MAX_POSTINGS) at = position;
+    }
+    return at;
+}
+
+/** The later notes in `note`'s scope that reach NEAR_THRESHOLD with it, in the order the full scan met them. */
+function partnersOf(note: Scanned, postings: Postings, marked: Int32Array): { other: Scanned; score: number }[] {
+    const found: { other: Scanned; score: number; at: number }[] = [];
+    for (const other of candidatesOf(note, postings)) {
+        if (note.hash === other.hash || note.linked.has(other.id) || other.linked.has(note.id)) continue;
+        const score = similarity(note.words.length, other.words, marked);
+        if (score >= NEAR_THRESHOLD) found.push({ other, score, at: firstMet(other, marked, postings) });
+    }
+    return found.sort((a, b) => a.at - b.at || a.other.id - b.other.id);
 }
 
 /**
  * Pairs whose topic and text word sets reach NEAR_THRESHOLD, within one scope. Notes are compared
  * only when they share an uncommon word; exact duplicates and replacement links are skipped.
  */
-function findNearDuplicates(scanned: Scanned[]): NearPair[] {
-    const postings = new Map<string, Scanned[]>();
-    for (const note of scanned) {
-        for (const word of note.words) postings.set(`${note.group}:${word}`, [...(postings.get(`${note.group}:${word}`) ?? []), note]);
-    }
-    const candidatesOf = (note: Scanned) => {
-        const candidates = new Set<Scanned>();
-        for (const word of note.words) {
-            const list = postings.get(`${note.group}:${word}`)!;
-            if (list.length <= MAX_POSTINGS) for (const other of list) if (other.id > note.id) candidates.add(other);
-        }
-        return candidates;
-    };
+function findNearDuplicates(scanned: Scanned[], words: number): NearPair[] {
+    const byScope = buildPostings(scanned);
+    // marked[word] is 1 + the word's position in the note being compared, 0 for words it lacks.
+    const marked = new Int32Array(words);
     const pairs: NearPair[] = [];
     for (const note of scanned) {
-        for (const other of candidatesOf(note)) {
-            if (note.hash === other.hash || note.linked.has(other.id) || other.linked.has(note.id)) continue;
-            const score = similarity(note.words, other.words);
-            if (score >= NEAR_THRESHOLD) {
-                pairs.push({ ids: [note.id, other.id], similarity: Math.round(score * 100) / 100, possible_conflict: note.negations !== other.negations });
-            }
+        for (let i = 0; i < note.words.length; i++) marked[note.words[i]!] = i + 1;
+        for (const { other, score } of partnersOf(note, byScope.get(note.group)!, marked)) {
+            pairs.push({ ids: [note.id, other.id], similarity: Math.round(score * 100) / 100, possible_conflict: note.negations !== other.negations });
         }
+        for (const word of note.words) marked[word] = 0;
     }
     return pairs.sort((a, b) => b.similarity - a.similarity || a.ids[0] - b.ids[0]);
 }
 
 export async function cleanupReport(db: D1Database, input: CleanupInput, now: Date = new Date()): Promise<CleanupReport> {
     const project = normalizeProject(input.project);
-    const { scanned, secrets, unused } = await scanNotes(db, parseScopeFilter(input.scope, project), project, now);
+    const { scanned, secrets, unused, words } = await scanNotes(db, parseScopeFilter(input.scope, project), project, now);
 
     // Exact duplicates: the same text, ignoring whitespace, within one scope.
     const byHash = new Map<string, Scanned[]>();
     for (const note of scanned) {
         const key = `${note.group}:${note.hash}`;
-        byHash.set(key, [...(byHash.get(key) ?? []), note]);
+        const group = byHash.get(key);
+        if (group) group.push(note);
+        else byHash.set(key, [note]);
     }
     const exactGroups = [...byHash.values()].filter(group => group.length > 1);
     const exactIds = new Set(exactGroups.flat().map(note => note.id));
-    const pairs = findNearDuplicates(scanned);
+    const pairs = findNearDuplicates(scanned, words);
 
     return {
         dry_run: true,

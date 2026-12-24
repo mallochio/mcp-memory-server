@@ -53,7 +53,11 @@ interface NoteRow {
 function unit(encoded: string): Float32Array | undefined {
     const components = decodeVector(encoded);
     const length = Math.hypot(...components);
-    return length ? Float32Array.from(components, value => value / length) : undefined;
+    if (!length) return undefined;
+    // A loop: Float32Array.from with a mapping function took over twice as long.
+    const vector = new Float32Array(components.length);
+    for (let i = 0; i < components.length; i++) vector[i] = components[i]! / length;
+    return vector;
 }
 
 /**
@@ -70,7 +74,12 @@ export function isoTime(createdAt: string | null | undefined, fallbackDate: stri
     return new Date(Number.isNaN(day) ? 0 : day).toISOString();
 }
 
-const cosine = (a: Float32Array, b: Float32Array) => a.reduce((sum, value, index) => sum + value * b[index]!, 0);
+/** A plain loop: reduce made buildGroups, which compares each seed with every vector, more than ten times slower. */
+function cosine(a: Float32Array, b: Float32Array): number {
+    let sum = 0;
+    for (let i = 0; i < a.length; i++) sum += a[i]! * b[i]!;
+    return sum;
+}
 
 /** Active notes without an active replacement, newest first, with their usage and embedding. Read only. */
 async function readNotes(db: D1Database): Promise<SweepNote[]> {
