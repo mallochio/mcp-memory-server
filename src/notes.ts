@@ -306,11 +306,11 @@ export function filterConditions(project: string, tag: string, binds: unknown[])
     return filters;
 }
 
+const capReached = (action: string) => new UserError(`Memory has reached ${MAX_ACTIVE_NOTES} active notes. Forget some old notes before ${action} more.`);
+
 async function checkActiveCap(db: D1Database, action: string): Promise<void> {
     const count = await db.prepare('SELECT COUNT(*) AS count FROM notes WHERE deleted_at IS NULL').first<{ count: number }>();
-    if ((count?.count ?? 0) >= MAX_ACTIVE_NOTES) {
-        throw new UserError(`Memory has reached ${MAX_ACTIVE_NOTES} active notes. Forget some old notes before ${action} more.`);
-    }
+    if ((count?.count ?? 0) >= MAX_ACTIVE_NOTES) throw capReached(action);
 }
 
 function isUniqueReplacementError(error: unknown): boolean {
@@ -358,22 +358,21 @@ export async function rememberNote(db: D1Database, viewer: Viewer, input: Rememb
 export async function insertNote(db: D1Database, viewer: Viewer, parsed: ParsedRemember): Promise<Note> {
     const { topic, text, project, tags, scope, kind, decidedOn, source, supersedes } = parsed;
 
-    await checkActiveCap(db, 'saving');
-
     // owner_id only records who saved a personal note (migration 0004 requires it); it grants nothing.
     const owner = scope === 'personal' ? viewer.githubId : null;
-    // One statement: the note is inserted only when the note it replaces is active and in the same
-    // scope, so a replacement can't move a decision into or out of personal notes.
+    // One statement: the note is inserted only below the active-note cap, so concurrent saves
+    // cannot pass it, and only when the note it replaces is active and in the same scope, so a
+    // replacement can't move a decision into or out of personal notes.
     let row: (MetaRow & { text: string }) | null;
     try {
         row = await db
             .prepare(
                 `INSERT INTO notes (topic, text, project, tags, scope, owner_id, kind, decided_on, source, supersedes, created_by, created_with)
                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
-                 WHERE ?10 IS NULL OR EXISTS (
+                 WHERE (SELECT COUNT(*) FROM notes WHERE deleted_at IS NULL) < ${MAX_ACTIVE_NOTES} AND (?10 IS NULL OR EXISTS (
                      SELECT 1 FROM notes AS t
                      WHERE t.id = ?10 AND t.deleted_at IS NULL AND t.scope = ?5
-                       AND (NOT EXISTS (SELECT 1 FROM json_each(?4) WHERE value = '${IMPORT_TAG}') OR ${imported('t')}))
+                       AND (NOT EXISTS (SELECT 1 FROM json_each(?4) WHERE value = '${IMPORT_TAG}') OR ${imported('t')})))
                  RETURNING id, topic, text, project, tags, scope, kind, decided_on, source, supersedes,
                      NULL AS superseded_by, created_at, created_by, created_with`
             )
@@ -386,6 +385,9 @@ export async function insertNote(db: D1Database, viewer: Viewer, parsed: ParsedR
         throw error;
     }
     if (!row) {
+        // Without a note to replace, only the cap stops the insert. With one, say which stopped it.
+        if (supersedes === null) throw capReached('saving');
+        await checkActiveCap(db, 'saving');
         const limit = tags.includes(IMPORT_TAG) ? ' An imported page can only replace another import.' : '';
         throw new UserError(`No active ${scope} note with id ${supersedes} to supersede; nothing was saved.${limit}`);
     }

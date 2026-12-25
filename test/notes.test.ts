@@ -102,6 +102,23 @@ describe('notes storage and search', () => {
         expect(await restoreNote(db, note.id)).toBeNull();
     });
 
+    it('saves only one of two notes sent at once for the last slot under the active-note cap', async () => {
+        const db = setup();
+        await db
+            .prepare(
+                `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4999)
+                 INSERT INTO notes (topic, text, kind, created_by) SELECT 'Filler ' || i, 'Filler note.', 'note', 'test' FROM n`
+            )
+            .run();
+        const results = await Promise.allSettled([save(db, work, { topic: 'Coffee', text: 'Flat white.' }), save(db, work, { topic: 'Tea', text: 'Green tea.' })]);
+
+        expect(results.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected']);
+        const cap = /Memory has reached 5000 active notes/;
+        expect(String(results.find(result => result.status === 'rejected')?.reason)).toMatch(cap);
+        // The cap is named first, as before, even when the note to replace does not exist either.
+        await expect(save(db, work, { topic: 'Juice', text: 'Orange.', supersedes: 99_999 })).rejects.toThrow(cap);
+    });
+
     it('quotes hostile FTS input and binds project and tag filters', async () => {
         const db = setup();
         const note = await save(db, work, { topic: 'Safe note', text: 'ordinary text', project: 'alpha' });
