@@ -137,7 +137,13 @@ interface Gated {
 export function buildServer(db: D1Database, viewer: Viewer, runtime: Runtime): McpServer {
     // Clients show the icons next to the server's name. They are static assets, served without sign-in.
     const icons = [512, 64].map(size => ({ src: `${runtime.origin}/icon-${size}.png`, mimeType: 'image/png', sizes: [`${size}x${size}`] }));
-    const server = new McpServer({ name: 'mcp-memory', version: VERSION, icons }, { instructions: INSTRUCTIONS });
+    // 2026-07-28 clients may reuse discover and tools/list for an hour instead of asking before every call.
+    // Both change only on deploy. Private: remember_url's presence depends on the address the token is bound to.
+    const hint = { ttlMs: 3_600_000, cacheScope: 'private' } as const;
+    const server = new McpServer(
+        { name: 'mcp-memory', version: VERSION, icons },
+        { instructions: INSTRUCTIONS, cacheHints: { 'server/discover': hint, 'tools/list': hint } }
+    );
     const used = (ids: number[]) => runtime.defer(recordUse(db, ids));
 
     /**

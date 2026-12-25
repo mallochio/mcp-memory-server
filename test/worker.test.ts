@@ -92,6 +92,16 @@ it('carries the signed-in viewer through the Durable Object into D1 without an M
         { src: `${origin}/icon-64.png`, mimeType: 'image/png', sizes: ['64x64'] }
     ]);
     expect((await rpc('tools/list', {})).tools).toHaveLength(10);
+    // 2026-07-28 clients may reuse discover and tools/list for an hour instead of asking before every call.
+    const _meta = {
+        'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+        'io.modelcontextprotocol/clientInfo': { name: 'fixture', version: '1' },
+        'io.modelcontextprotocol/clientCapabilities': {}
+    };
+    for (const method of ['server/discover', 'tools/list']) {
+        const modern = await post(JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: { _meta } }), { 'mcp-protocol-version': '2026-07-28', 'mcp-method': method });
+        expect(await modern.json()).toMatchObject({ result: { ttlMs: 3_600_000, cacheScope: 'private' } });
+    }
     // Without Cloudflare's edge in front nothing refuses private addresses at connect time, so there is no remember_url.
     const unguarded = await post(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }), { 'cf-ray': '' });
     expect(await unguarded.text()).not.toContain('remember_url');
