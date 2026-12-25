@@ -4,7 +4,8 @@ import { McpServer } from '@modelcontextprotocol/server';
 import * as z from 'zod';
 import { cleanupReport, formatCleanupReport } from './cleanup';
 import { type ImportInput, importUrl } from './extract';
-import { applyGate, candidateVector, gateForget, gateRemember, gateSupersede, type GateRuntime } from './gate';
+import { GATE } from './gate-config';
+import { applyGate, candidateVector, gateForget, gateRemember, gateSupersede, type GateRuntime, type NoteView, rememberNeighbours, rememberProbe } from './gate';
 import {
     DEFAULT_RESULTS,
     EXCERPT_LENGTH,
@@ -31,9 +32,9 @@ import {
     UserError,
     type Viewer
 } from './notes';
-import { type RecallResult, recallNotes, type SimilarNote, similarNotes } from './search';
+import { MAX_SIMILAR, type RecallResult, recallNotes, type SimilarNote, similarNotes, similarVectors } from './search';
 import { latestSweepReport } from './sweep';
-import { type Embed, embedNote } from './vectors';
+import { type Embed, embedNote, storeKnownVector } from './vectors';
 import type { WebDeps } from './web';
 
 export const VERSION = '1.4.0';
@@ -127,6 +128,12 @@ function missMessage(result: RecallResult): string | undefined {
 
 const notFound = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
 
+/** What the decision gate read before a save: the close notes it found, and the highest note id then (NaN when the read failed). */
+interface Gated {
+    close: NoteView[];
+    newest: Promise<number>;
+}
+
 export function buildServer(db: D1Database, viewer: Viewer, runtime: Runtime): McpServer {
     // Clients show the icons next to the server's name. They are static assets, served without sign-in.
     const icons = [512, 64].map(size => ({ src: `${runtime.origin}/icon-${size}.png`, mimeType: 'image/png', sizes: [`${size}x${size}`] }));
@@ -136,11 +143,18 @@ export function buildServer(db: D1Database, viewer: Viewer, runtime: Runtime): M
     /**
      * Embed a saved note and find the existing notes close to it. The note is already saved, so a
      * failure here is logged and reported as no similar notes: an error would make the caller
-     * save the same note again.
+     * save the same note again. `gated`: what the decision gate read before the save, with `known`.
      */
-    async function closeNotes(note: Note, known: number[] | null): Promise<SimilarNote[]> {
+    async function closeNotes(note: Note, known: number[] | null, gated?: Gated): Promise<SimilarNote[]> {
         try {
-            return await similarNotes(db, note, await embedNote(db, runtime.embed, note, known));
+            if (!gated || !known) return await similarNotes(db, note, await embedNote(db, runtime.embed, note, known));
+            const backfilled = await storeKnownVector(db, runtime.embed, note.id, known);
+            // The gate ranked the notes close to this same vector, so the first of them are the answer,
+            // unless older notes were just given a vector or another note was saved since.
+            if (!backfilled && GATE.neighbours >= MAX_SIMILAR && note.id === (await gated.newest) + 1) {
+                return gated.close.slice(0, MAX_SIMILAR).map(({ id, topic, project, date }) => ({ id, topic, project, date }));
+            }
+            return await similarNotes(db, note, known);
         } catch (error) {
             console.warn(JSON.stringify({ message: 'Looking for similar notes failed; the note was saved.', error: String(error) }));
             return [];
@@ -148,22 +162,38 @@ export function buildServer(db: D1Database, viewer: Viewer, runtime: Runtime): M
     }
 
     /**
-     * Run the decision gate on a validated remember request. The gate embeds the candidate to find
-     * its close notes; the vector is returned so the save does not embed it again.
+     * Gate, insert, and look for close notes: the path every new note takes. The gate embeds the
+     * candidate to find its close notes; the save reuses the vector and the notes it found. The
+     * stored vectors the gate scores and the highest id do not depend on the candidate, so they are
+     * read while it is embedded, as each D1 round trip is slow from the Durable Object.
      */
-    async function gatedVector(parsed: ParsedRemember): Promise<number[] | null> {
-        const gate = runtime.gate;
-        if (!gate) return null;
-        const vector = await candidateVector(runtime.embed, parsed);
-        await applyGate(gate, 'remember', () => gateRemember(db, gate.jev, parsed, vector));
-        return vector;
-    }
-
-    /** Gate, insert, and look for close notes: the path every new note takes. */
     async function save(parsed: ParsedRemember) {
-        const vector = await gatedVector(parsed);
+        const gate = runtime.gate;
+        if (!gate) {
+            const note = await insertNote(db, viewer, parsed);
+            return { note, similar: await closeNotes(note, null) };
+        }
+        const vectors = runtime.embed ? similarVectors(db, rememberProbe(parsed)) : undefined;
+        // Unused when the embedding fails; an error then has nowhere to go.
+        vectors?.catch(() => {});
+        // One row, to tell whether another note is saved between the gate's reads and this insert.
+        const newest = runtime.embed
+            ? db
+                  .prepare('SELECT max(id) AS id FROM notes')
+                  .first<{ id: number | null }>()
+                  .then(
+                      row => row?.id ?? 0,
+                      () => Number.NaN
+                  )
+            : undefined;
+        const vector = await candidateVector(runtime.embed, parsed);
+        let close: NoteView[] | undefined;
+        await applyGate(gate, 'remember', async () => {
+            close = await rememberNeighbours(db, parsed, vector, vectors);
+            return gateRemember(gate.jev, parsed, close);
+        });
         const note = await insertNote(db, viewer, parsed);
-        return { note, similar: await closeNotes(note, vector) };
+        return { note, similar: await closeNotes(note, vector, vector && close && newest ? { close, newest } : undefined) };
     }
 
     server.registerTool(

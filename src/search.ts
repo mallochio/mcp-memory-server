@@ -30,7 +30,7 @@ import { allWords, formsOf, type KeywordMatch, queryWords, rankMatches, type Sem
 import { EMBEDDING_MODEL, type Embed, MAX_VECTORS, similarityTo, tryEmbed } from './vectors';
 
 const MAX_QUERY = 1_000;
-const MAX_SIMILAR = 3;
+export const MAX_SIMILAR = 3;
 
 export interface RecallInput {
     query: string;
@@ -171,7 +171,7 @@ function vectorQuery(db: D1Database, filter: Filter): D1PreparedStatement {
         .bind(...binds);
 }
 
-type VectorRow = RankRow & { vector: string };
+export type VectorRow = RankRow & { vector: string };
 
 /** Each row of vectorQuery scored against `vector`. */
 function semanticMatches(results: VectorRow[], vector: number[]): SemanticMatch[] {
@@ -270,19 +270,46 @@ export async function recallNotes(db: D1Database, input: RecallInput, options: S
  * means similar text; without one, a note containing most of the new topic's words.
  */
 export async function similarNotes(db: D1Database, note: SimilarProbe, vector: number[] | null, options: SearchOptions = {}): Promise<SimilarNote[]> {
+    const ids = await similarIds(db, note, vector, options);
+    if (!ids.length) return [];
+    const { results } = await db
+        .prepare(
+            `SELECT n.id, n.topic, n.project, substr(coalesce(n.decided_on, n.created_at), 1, 10) AS date
+             FROM notes AS n WHERE n.id IN (SELECT value FROM json_each(?1))`
+        )
+        .bind(JSON.stringify(ids))
+        .all<SimilarNote>();
+    const rows = new Map(results.map(row => [row.id, row]));
+    return ids.flatMap(id => rows.get(id) ?? []);
+}
+
+const similarFilter = (note: SimilarProbe): Filter => ({
+    scope: note.scope === 'personal' || note.project === 'personal' ? 'personal' : 'shared',
+    project: '',
+    tag: '',
+    includeSuperseded: false,
+    exclude: [note.id, ...(note.supersedes != null ? [note.supersedes] : [])],
+    // Like with like: a web page must not block or retire what the user said, nor the reverse.
+    imported: note.tags.includes(IMPORT_TAG)
+});
+
+/** The rows similarIds scores `note`'s vector against. Start it before the vector is ready and pass it to similarIds. */
+export const similarVectors = async (db: D1Database, note: SimilarProbe): Promise<VectorRow[]> =>
+    (await vectorQuery(db, similarFilter(note)).all<VectorRow>()).results;
+
+/** The ids of the notes similarNotes returns, closest first, without reading the notes. `vectors`: similarVectors for `note`, when already started. */
+export async function similarIds(
+    db: D1Database,
+    note: SimilarProbe,
+    vector: number[] | null,
+    options: SearchOptions = {},
+    vectors?: Promise<VectorRow[]>
+): Promise<number[]> {
     const tuning = options.tuning ?? TUNING;
-    const filter: Filter = {
-        scope: note.scope === 'personal' || note.project === 'personal' ? 'personal' : 'shared',
-        project: '',
-        tag: '',
-        includeSuperseded: false,
-        exclude: [note.id, ...(note.supersedes != null ? [note.supersedes] : [])],
-        // Like with like: a web page must not block or retire what the user said, nor the reverse.
-        imported: note.tags.includes(IMPORT_TAG)
-    };
+    const filter = similarFilter(note);
     let ids: number[];
     if (vector) {
-        const semantic = semanticMatches((await vectorQuery(db, filter).all<VectorRow>()).results, vector);
+        const semantic = semanticMatches(await (vectors ?? similarVectors(db, note)), vector);
         ids = semantic
             .filter(match => match.similarity >= tuning.similarNote)
             .sort((a, b) => b.similarity - a.similarity)
@@ -296,15 +323,5 @@ export async function similarNotes(db: D1Database, note: SimilarProbe, vector: n
             .filter(match => (match.coverage ?? 0) >= tuning.similarCoverage)
             .map(match => match.id);
     }
-    ids = ids.slice(0, options.limit ?? MAX_SIMILAR);
-    if (!ids.length) return [];
-    const { results } = await db
-        .prepare(
-            `SELECT n.id, n.topic, n.project, substr(coalesce(n.decided_on, n.created_at), 1, 10) AS date
-             FROM notes AS n WHERE n.id IN (SELECT value FROM json_each(?1))`
-        )
-        .bind(JSON.stringify(ids))
-        .all<SimilarNote>();
-    const rows = new Map(results.map(row => [row.id, row]));
-    return ids.flatMap(id => rows.get(id) ?? []);
+    return ids.slice(0, options.limit ?? MAX_SIMILAR);
 }

@@ -11,7 +11,7 @@
 import { GATE, type GateMode } from './gate-config';
 import { choiceOf, type Jev, type JevResult, noulOf, type Question, topNote } from './jev';
 import { getNote, type Note, type ParsedRemember, UserError } from './notes';
-import { type SimilarProbe, similarNotes } from './search';
+import { type SimilarProbe, similarIds, type VectorRow } from './search';
 import { decodeVector, EMBEDDING_MODEL, type Embed, embeddingText, tryEmbed } from './vectors';
 
 export interface GateRuntime {
@@ -36,7 +36,7 @@ export interface Decision {
 }
 
 /** An existing note as Jev sees it. */
-interface NoteView {
+export interface NoteView {
     id: number;
     topic: string;
     kind: string;
@@ -145,14 +145,27 @@ function judgeRemember(
     return { verdict: 'save', action: 'allow' };
 }
 
-/** `vector` is the candidate's embedding from candidateVector, or null. */
-export async function gateRemember(db: D1Database, jev: Jev, parsed: ParsedRemember, vector: number[] | null): Promise<Decision> {
-    const probe: SimilarProbe = { id: 0, topic: parsed.topic, project: parsed.project, scope: parsed.scope, supersedes: parsed.supersedes ?? undefined, tags: parsed.tags };
-    const close = await similarNotes(db, probe, vector, { limit: GATE.neighbours });
-    const existing = await readViews(
-        db,
-        close.map(note => note.id)
-    );
+/** What similarIds looks around for a remember candidate, which has no id yet. */
+export const rememberProbe = (parsed: ParsedRemember): SimilarProbe => ({
+    id: 0,
+    topic: parsed.topic,
+    project: parsed.project,
+    scope: parsed.scope,
+    supersedes: parsed.supersedes ?? undefined,
+    tags: parsed.tags
+});
+
+/**
+ * The existing notes Jev sees beside a remember candidate, closest first. `vector` is the
+ * candidate's embedding from candidateVector, or null; `vectors` is similarVectors for
+ * rememberProbe, when already started.
+ */
+export async function rememberNeighbours(db: D1Database, parsed: ParsedRemember, vector: number[] | null, vectors?: Promise<VectorRow[]>): Promise<NoteView[]> {
+    return readViews(db, await similarIds(db, rememberProbe(parsed), vector, { limit: GATE.neighbours }, vectors));
+}
+
+/** `existing` is rememberNeighbours for the candidate. */
+export async function gateRemember(jev: Jev, parsed: ParsedRemember, existing: NoteView[]): Promise<Decision> {
     const state = {
         today: today(),
         candidate: {
@@ -266,21 +279,16 @@ function judgeForget(
 
 /** Null when the note is missing: forget then reports that itself. */
 export async function gateForget(db: D1Database, jev: Jev, id: number): Promise<Decision | null> {
-    const target = await getNote(db, id);
+    const [target, stored] = await Promise.all([
+        getNote(db, id),
+        db.prepare('SELECT vector FROM note_vectors WHERE note_id = ?1 AND model = ?2').bind(id, EMBEDDING_MODEL).first<{ vector: string }>()
+    ]);
     if (!target) return null;
     // Already replaced: the evidence is on record and the history is kept, so forgetting it only hides it.
     if (target.superseded_by != null) {
         return { verdict: 'forget_already_superseded', action: 'allow', probabilities: {}, existingIds: [id, target.superseded_by], subject: String(id) };
     }
-    const stored = await db
-        .prepare('SELECT vector FROM note_vectors WHERE note_id = ?1 AND model = ?2')
-        .bind(id, EMBEDDING_MODEL)
-        .first<{ vector: string }>();
-    const close = await similarNotes(db, target, stored ? decodeVector(stored.vector) : null, { limit: GATE.neighbours });
-    const others = await readViews(
-        db,
-        close.map(note => note.id)
-    );
+    const others = await readViews(db, await similarIds(db, target, stored ? decodeVector(stored.vector) : null, { limit: GATE.neighbours }));
     const askEnded = GATE.forget.endedKinds.includes(target.kind);
     // A note that is not a state note and has nothing close to it leaves nothing to ask Jev.
     const questions = forgetQuestions(others, askEnded);

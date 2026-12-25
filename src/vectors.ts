@@ -82,16 +82,9 @@ export function similarityTo(query: number[]): (encoded: string) => number {
     };
 }
 
-/**
- * Embed a note that was just saved and store its vector, together with up to BACKFILL_PER_SAVE
- * older notes that have none for the current model. Only the newest MAX_VECTORS notes are looked
- * at: recall scores no others, and the bound keeps a save from reading the whole table. Returns
- * the new note's vector, or null when embedding is unavailable. A caller that already embedded
- * the note, as the decision gate does before saving, passes `known` to spare a second model call.
- */
-export async function embedNote(db: D1Database, embed: Embed | undefined, note: Embeddable, known?: number[] | null): Promise<number[] | null> {
-    if (!embed && !known) return null;
-    const { results: missing } = await db
+/** Up to BACKFILL_PER_SAVE of the newest MAX_VECTORS active notes, other than `skip`, that have no vector for the current model. */
+const missingQuery = (db: D1Database, skip: number) =>
+    db
         .prepare(
             `SELECT n.id, n.topic, n.text
              FROM (SELECT id, topic, text FROM notes WHERE deleted_at IS NULL ORDER BY id DESC LIMIT ${MAX_VECTORS}) AS n
@@ -100,16 +93,9 @@ export async function embedNote(db: D1Database, embed: Embed | undefined, note: 
              ORDER BY n.id DESC
              LIMIT ?3`
         )
-        .bind(EMBEDDING_MODEL, note.id, BACKFILL_PER_SAVE)
-        .all<Embeddable>();
-    const toEmbed = known ? missing : [note, ...missing];
-    const embedded = await tryEmbed(embed, toEmbed.map(embeddingText));
-    const vectors = new Map<number, number[]>();
-    if (known) vectors.set(note.id, known);
-    toEmbed.forEach((item, index) => {
-        if (embedded) vectors.set(item.id, embedded[index]!);
-    });
-    if (!vectors.size) return null;
+        .bind(EMBEDDING_MODEL, skip, BACKFILL_PER_SAVE);
+
+async function storeVectors(db: D1Database, vectors: Map<number, number[]>): Promise<void> {
     await db
         .prepare(
             `INSERT OR REPLACE INTO note_vectors (note_id, model, vector)
@@ -117,5 +103,37 @@ export async function embedNote(db: D1Database, embed: Embed | undefined, note: 
         )
         .bind(JSON.stringify([...vectors].map(([id, vector]) => ({ id, vector: encodeVector(vector) }))), EMBEDDING_MODEL)
         .run();
-    return vectors.get(note.id) ?? null;
+}
+
+/**
+ * Store the vector of a note that was just saved, together with those of up to BACKFILL_PER_SAVE
+ * older notes that have none for the current model, as embedNote does. The vector is stored while
+ * the older notes are read, as neither waits for the other. Returns how many older notes were read.
+ */
+export async function storeKnownVector(db: D1Database, embed: Embed | undefined, noteId: number, known: number[]): Promise<number> {
+    const [{ results: missing }] = await Promise.all([missingQuery(db, noteId).all<Embeddable>(), storeVectors(db, new Map([[noteId, known]]))]);
+    const embedded = await tryEmbed(embed, missing.map(embeddingText));
+    if (embedded) await storeVectors(db, new Map(missing.map((item, index) => [item.id, embedded[index]!])));
+    return missing.length;
+}
+
+/**
+ * Embed a note that was just saved and store its vector, together with up to BACKFILL_PER_SAVE
+ * older notes that have none for the current model. Only the newest MAX_VECTORS notes are looked
+ * at: recall scores no others, and the bound keeps a save from reading the whole table. Returns
+ * the new note's vector, or null when embedding is unavailable. A caller that already embedded
+ * the note, as the decision gate does before saving, passes `known` to spare a second model call.
+ */
+export async function embedNote(db: D1Database, embed: Embed | undefined, note: Embeddable, known?: number[] | null): Promise<number[] | null> {
+    if (known) {
+        await storeKnownVector(db, embed, note.id, known);
+        return known;
+    }
+    if (!embed) return null;
+    const { results: missing } = await missingQuery(db, note.id).all<Embeddable>();
+    const toEmbed = [note, ...missing];
+    const embedded = await tryEmbed(embed, toEmbed.map(embeddingText));
+    if (!embedded) return null;
+    await storeVectors(db, new Map(toEmbed.map((item, index) => [item.id, embedded[index]!])));
+    return embedded[0]!;
 }
