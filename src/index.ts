@@ -145,6 +145,32 @@ export class Memory extends DurableObject<Env> {
     }
 }
 
+/**
+ * How long a colo keeps an access token's KV record, in seconds; KV's default is 60. The OAuth provider
+ * reads the record on every /mcp request and has no option to set this. A record is written once under
+ * a fresh key and never overwritten, and its own expiresAt is still checked, so the cost is that a
+ * revoked token can keep working for up to this long in a colo that read it recently. 300 s covers the
+ * 60-300 s gaps between calls, which made up most cold reads in production; longer gaps were rarer.
+ */
+const TOKEN_CACHE_TTL = 300;
+
+/** OAUTH_KV with cacheTtl added to reads of `token:` keys. Every other call reaches the binding as made. */
+function cacheTokenReads(kv: KVNamespace): KVNamespace {
+    return new Proxy(kv, {
+        get(target, prop) {
+            const value = Reflect.get(target, prop, target);
+            if (typeof value !== 'function') return value;
+            if (prop !== 'get') return value.bind(target);
+            return (key: unknown, options?: unknown) => {
+                if (typeof key === 'string' && key.startsWith('token:')) {
+                    options = typeof options === 'string' ? { type: options, cacheTtl: TOKEN_CACHE_TTL } : { cacheTtl: TOKEN_CACHE_TTL, ...(options as object) };
+                }
+                return Reflect.apply(value, target, options === undefined ? [key] : [key, options]);
+            };
+        }
+    });
+}
+
 // Every token is bound to the address clients connect to: https://mcp-memory.<subdomain>.workers.dev/mcp
 // once deployed, http://localhost:8787/mcp under `npm run dev`.
 const providers = new Map<string, OAuthProvider<AuthEnv>>();
@@ -168,7 +194,10 @@ function providerFor(resource: string): OAuthProvider<AuthEnv> {
 
 export default {
     fetch(request: Request, env: AuthEnv, ctx: ExecutionContext): Promise<Response> {
-        return providerFor(new URL('/mcp', request.url).href).fetch(request, env, ctx);
+        const url = new URL(request.url);
+        // Only API requests: sign-in, refresh and revocation read and write OAUTH_KV as before.
+        const routed = url.pathname === '/mcp' ? { ...env, OAUTH_KV: cacheTokenReads(env.OAUTH_KV) } : env;
+        return providerFor(new URL('/mcp', url).href).fetch(request, routed, ctx);
     },
 
     /** The weekly cron trigger in wrangler.jsonc. A failure is logged and the next week runs as usual. */
