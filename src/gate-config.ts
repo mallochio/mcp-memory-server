@@ -27,8 +27,13 @@ export const gateMode = (value: unknown): GateMode => (value === 'enforce' ? 'en
 export const JEV = {
     /** TypeSafe's Jev through the OpenCode Go key (Worker secret OPENCODE_GO_API_KEY). Docs: https://opencode.ai/docs/console/go */
     endpoint: 'https://opencode.ai/inference/go/systemone/v1/systemone',
-    /** jev-1.16 is half price through 31 Dec 2026 UTC; after that jev-1.14. */
-    model: { current: 'jev-1.16', fallback: 'jev-1.14', currentUntil: '2027-01-01T00:00:00Z' },
+    /**
+     * Every threshold below was tuned on jev-1.16, so the gate stays on it. Changing the model means
+     * re-running the evaluation first.
+     */
+    model: 'jev-1.16',
+    /** jev-1.16 is half price through 31 Dec 2026 UTC and list price after. */
+    discountUntil: '2027-01-01T00:00:00Z',
     /** USD per million input tokens (output is free). Used only when the response carries no list cost. */
     pricePerMTok: { discounted: { 'jev-1.16': 0.021, 'jev-1.14': 0.042 }, regular: { 'jev-1.16': 0.042, 'jev-1.14': 0.042 } } as Record<
         'discounted' | 'regular',

@@ -26,4 +26,17 @@ describe('createJev', () => {
         await asked;
         expect(vi.getTimerCount()).toBe(0);
     });
+
+    it('keeps asking jev-1.16, the version the thresholds were tuned on, after its discount ends', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2027-01-01T00:00:01Z'));
+        const sent: { model: string }[] = [];
+        const ask = createJev('key', async (_input, init) => {
+            sent.push(JSON.parse(String(init?.body)));
+            return Response.json({ answers: {}, usage: { input_tokens: 1_000_000 } });
+        });
+        const result = await ask({}, QUESTIONS);
+        expect(sent[0]!.model).toBe('jev-1.16');
+        expect(result.costUSD).toBeCloseTo(0.042);
+    });
 });

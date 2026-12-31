@@ -26,12 +26,8 @@ export class JevUnavailable extends Error {}
 /** Ask Jev these questions about this state. */
 export type Jev = (state: unknown, questions: Record<string, Question>) => Promise<JevResult>;
 
-export function jevModel(now: Date): string {
-    return now.getTime() < Date.parse(JEV.model.currentUntil) ? JEV.model.current : JEV.model.fallback;
-}
-
 function listCost(model: string, inputTokens: number, now: Date): number {
-    const table = now.getTime() < Date.parse(JEV.model.currentUntil) ? JEV.pricePerMTok.discounted : JEV.pricePerMTok.regular;
+    const table = now.getTime() < Date.parse(JEV.discountUntil) ? JEV.pricePerMTok.discounted : JEV.pricePerMTok.regular;
     return ((table[model] ?? 0.042) * inputTokens) / 1_000_000;
 }
 
@@ -60,7 +56,7 @@ export function createJev(apiKey: string | undefined, fetcher: typeof fetch = fe
     return async (state, questions) => {
         if (!apiKey) throw new JevUnavailable('OPENCODE_GO_API_KEY is not set');
         const now = new Date();
-        const model = jevModel(now);
+        const model = JEV.model;
         const started = Date.now();
         // Cleared once the answer is read: an AbortSignal.timeout stays pending and keeps the Durable Object call open.
         const timeout = new AbortController();
