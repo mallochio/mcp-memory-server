@@ -10,7 +10,7 @@
 
 import { GATE, type GateMode } from './gate-config';
 import { choiceOf, type Jev, type JevResult, noulOf, type Question, topNote } from './jev';
-import { getNote, type Note, type ParsedRemember, UserError } from './notes';
+import { getNote, IMPORT_TAG, type Note, type ParsedRemember, UserError } from './notes';
 import { type SimilarProbe, similarIds, type VectorRow } from './search';
 import { decodeVector, EMBEDDING_MODEL, type Embed, embeddingText, tryEmbed } from './vectors';
 
@@ -118,21 +118,27 @@ function rememberQuestions(existing: NoteView[]): Record<string, Question> {
     return questions;
 }
 
+/**
+ * `replaced` is the note named in supersedes and `replaces` P(the candidate really replaces it).
+ * The other checks look only at the other close notes, which never include the replaced one.
+ */
 function judgeRemember(
     p: { worth_saving: number; duplicate: number; update_existing: number; makes_stale: number },
     closest: NoteView | undefined,
-    hasReplacement: boolean
+    replacing?: { replaced: Pick<NoteView, 'id' | 'topic'>; replaces: number }
 ): Pick<Decision, 'verdict' | 'action' | 'message'> {
     const T = GATE.remember;
     const label = closest ? `note ${closest.id} ("${closest.topic}")` : 'an existing note';
-    if (!hasReplacement && p.duplicate >= T.duplicateBlock) {
+    if (p.duplicate >= T.duplicateBlock) {
         return {
             verdict: 'duplicate',
             action: 'block',
             message: `Memory gate: this note duplicates ${label}. Skip it: do not call remember again for this. If it adds a detail, call supersede, or remember with supersedes set to ${closest?.id ?? 'that note'}, instead.`
         };
     }
-    if (!hasReplacement && (p.update_existing >= T.updateBlock || p.makes_stale >= T.makesStaleBlock)) {
+    // Replacing one note while its siblings stay current is normal, so an update of another close note is only logged.
+    if (replacing) return judgeReplacement(replacing) ?? allowSave(p);
+    if (p.update_existing >= T.updateBlock || p.makes_stale >= T.makesStaleBlock) {
         const stale = p.makes_stale >= T.makesStaleBlock;
         return {
             verdict: stale ? 'makes_stale' : 'update_existing',
@@ -140,9 +146,23 @@ function judgeRemember(
             message: `Memory gate: this note ${stale ? 'makes' : 'updates'} ${label}${stale ? ' out of date' : ''}. Save it again with supersedes set to ${closest?.id ?? 'that note'}, so the old note is replaced and not left beside it.`
         };
     }
-    // Advisory only: logged so a week of verdicts shows what it would catch, but it never stops a write.
-    if (p.worth_saving <= T.notWorthRejectBelow) return { verdict: 'not_worth', action: 'allow' };
-    return { verdict: 'save', action: 'allow' };
+    return allowSave(p);
+}
+
+// Advisory only: logged so a week of verdicts shows what it would catch, but it never stops a write.
+const allowSave = (p: { worth_saving: number }): Pick<Decision, 'verdict' | 'action'> => ({
+    verdict: p.worth_saving <= GATE.remember.notWorthRejectBelow ? 'not_worth' : 'save',
+    action: 'allow'
+});
+
+/** A refusal when the note named in supersedes does not look replaced, else undefined. */
+function judgeReplacement({ replaced, replaces }: { replaced: Pick<NoteView, 'id' | 'topic'>; replaces: number }): Pick<Decision, 'verdict' | 'action' | 'message'> | undefined {
+    if (replaces >= GATE.supersede.replacesMin) return undefined;
+    return {
+        verdict: 'supersede_doubtful',
+        action: 'block',
+        message: `Memory gate: this note does not look like a newer version of note ${replaced.id} ("${replaced.topic}"), so nothing was saved and note ${replaced.id} stays current. If this note adds something note ${replaced.id} does not cover, save it without supersedes; otherwise skip it.`
+    };
 }
 
 /** What similarIds looks around for a remember candidate, which has no id yet. */
@@ -164,8 +184,47 @@ export async function rememberNeighbours(db: D1Database, parsed: ParsedRemember,
     return readViews(db, await similarIds(db, rememberProbe(parsed), vector, { limit: GATE.neighbours }, vectors));
 }
 
-/** `existing` is rememberNeighbours for the candidate. */
-export async function gateRemember(jev: Jev, parsed: ParsedRemember, existing: NoteView[]): Promise<Decision> {
+/** The same work: one URL, or two versions of one arXiv paper. Then a re-import plainly replaces the earlier import. */
+const sameWork = (a: string, b: string) => {
+    const work = (source: string) => (source.startsWith('https://arxiv.org/abs/') ? source.replace(/v\d+$/, '') : source);
+    return a !== '' && work(a) === work(b);
+};
+
+/**
+ * Whether `replacement` is a newer version of `replaced`: the question supersede asks, also asked
+ * for remember with supersedes. A re-import of the same work replaces its earlier import without a question.
+ */
+async function askReplaces(jev: Jev, replacement: NoteView & { source?: string }, replaced: Note): Promise<{ replaces: number; result?: JevResult }> {
+    if (replacement.source !== undefined && sameWork(replacement.source, replaced.source ?? '')) return { replaces: 1 };
+    const { source: _, ...view } = replacement;
+    const result = await jev(
+        { today: today(), replacement: view, replaced: viewOf(replaced) },
+        {
+            replaces: {
+                type: 'noul',
+                instructions: 'Is `replacement` a newer version of the same subject as `replaced`, so that `replaced` is no longer the current note?'
+            }
+        }
+    );
+    return { replaces: noulOf(result, 'replaces'), result };
+}
+
+/** `existing` is rememberNeighbours for the candidate, which leaves out the note it replaces. */
+export async function gateRemember(db: D1Database, jev: Jev, parsed: ParsedRemember, existing: NoteView[]): Promise<Decision> {
+    const candidateView = {
+        id: 0,
+        topic: parsed.topic,
+        kind: parsed.kind,
+        project: parsed.project,
+        date: parsed.decidedOn ?? today(),
+        text: clip(parsed.text, GATE.maxCharsPerNote),
+        ...(parsed.tags.includes(IMPORT_TAG) ? { source: parsed.source ?? '' } : {})
+    };
+    // Asked beside the other questions. A missing replaced note is reported by the insert itself.
+    const replacing =
+        parsed.supersedes !== null
+            ? getNote(db, parsed.supersedes).then(async replaced => (replaced ? { replaced, ...(await askReplaces(jev, candidateView, replaced)) } : undefined))
+            : undefined;
     const state = {
         today: today(),
         candidate: {
@@ -188,10 +247,11 @@ export async function gateRemember(jev: Jev, parsed: ParsedRemember, existing: N
     };
     const closestProbabilities = choiceOf(result, 'closest');
     const closest = existing.find(note => note.id === (topNote(closestProbabilities).id ?? existing[0]?.id));
+    const replaced = await replacing;
     return {
-        ...judgeRemember(p, closest, parsed.supersedes !== null),
-        probabilities: { ...p, ...(closestProbabilities ? { closest: closestProbabilities } : {}) },
-        existingIds: existing.map(note => note.id),
+        ...judgeRemember(p, closest, replaced),
+        probabilities: { ...p, ...(closestProbabilities ? { closest: closestProbabilities } : {}), ...(replaced ? { replaces: replaced.replaces } : {}) },
+        existingIds: [...existing.map(note => note.id), ...(replaced ? [replaced.replaced.id] : [])],
         subject: parsed.topic,
         jev: jevMeta(result)
     };
@@ -203,17 +263,13 @@ export async function gateRemember(jev: Jev, parsed: ParsedRemember, existing: N
 export async function gateSupersede(db: D1Database, jev: Jev, id: number, supersedes: number): Promise<Decision | null> {
     const [replacement, replaced] = await Promise.all([getNote(db, id), getNote(db, supersedes)]);
     if (!replacement || !replaced) return null;
-    const result = await jev(
-        { today: today(), replacement: viewOf(replacement), replaced: viewOf(replaced) },
-        {
-            replaces: {
-                type: 'noul',
-                instructions: 'Is `replacement` a newer version of the same subject as `replaced`, so that `replaced` is no longer the current note?'
-            }
-        }
-    );
-    const replaces = noulOf(result, 'replaces');
-    const base = { probabilities: { replaces }, existingIds: [replacement.id, replaced.id], subject: `${id} replaces ${supersedes}`, jev: jevMeta(result) };
+    const { replaces, result } = await askReplaces(jev, { ...viewOf(replacement), ...(replacement.tags.includes(IMPORT_TAG) ? { source: replacement.source ?? '' } : {}) }, replaced);
+    const base = {
+        probabilities: { replaces },
+        existingIds: [replacement.id, replaced.id],
+        subject: `${id} replaces ${supersedes}`,
+        ...(result ? { jev: jevMeta(result) } : {})
+    };
     if (replaces < GATE.supersede.replacesMin) {
         return {
             ...base,

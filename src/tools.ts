@@ -196,7 +196,7 @@ export function buildServer(db: D1Database, viewer: Viewer, runtime: Runtime): M
         let close: NoteView[] | undefined;
         await applyGate(gate, 'remember', async () => {
             close = await rememberNeighbours(db, parsed, vector, vectors);
-            return gateRemember(gate.jev, parsed, close);
+            return gateRemember(db, gate.jev, parsed, close);
         });
         const note = await insertNote(db, viewer, parsed);
         return { note, similar: await closeNotes(note, vector, vector && close && newest ? { close, newest } : undefined) };
@@ -207,7 +207,7 @@ export function buildServer(db: D1Database, viewer: Viewer, runtime: Runtime): M
         {
             title: 'Remember a note',
             description:
-                'Save one note to long-term memory so later conversations can find it. Call this when the user states a decision or a preference, when work produces a finding or reaches a state a later conversation will need, or when asked to remember something. Write the text so it stands on its own: what, why, and as of when. Leave out what the code, the git history, or a guidance file already records. The result names existing notes close to the new one; when the new note replaces one of them, call supersede. A decision gate may refuse the save as a duplicate or an update of an existing note, and says what to do instead. Returns the new note id.',
+                'Save one note to long-term memory so later conversations can find it. Call this when the user states a decision or a preference, when work produces a finding or reaches a state a later conversation will need, or when asked to remember something. Write the text so it stands on its own: what, why, and as of when. Leave out what the code, the git history, or a guidance file already records. The result names existing notes close to the new one; when the new note replaces one of them, call supersede. A decision gate may refuse the save as a duplicate or an update of an existing note, or, with supersedes, because the new note does not look like a newer version of the one it names; it says what to do instead. Returns the new note id.',
             inputSchema: z.object({
                 topic: z
                     .string()

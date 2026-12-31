@@ -46,19 +46,33 @@ describe('the decision gate on remember', () => {
         expect(vectors.results).toEqual([{ note_id: 1 }, { note_id: 2 }]);
     });
 
-    it('in enforce mode lets a remember that names what it replaces through, even when it looks like a duplicate', async () => {
-        const { call } = gated({ duplicate: 0.93, closest: '#1' }, 'enforce');
-        await call('remember', first);
-
-        const refused = await call('remember', repeat);
+    it('saves a remember with supersedes only when Jev finds it really replaces that note', async () => {
+        const doubtful = gated({ replaces: 0.89 }, 'enforce');
+        await doubtful.call('remember', first);
+        const refused = await doubtful.call('remember', { ...repeat, supersedes: 1 });
         expect(refused.isError).toBe(true);
-        expect(refused.content[0]!.text).toMatch(/duplicates note 1.*Skip it/);
-        expect((await call('list', {})).structuredContent?.notes).toHaveLength(1);
+        expect(refused.content[0]!.text).toMatch(/does not look like a newer version of note 1 \("Deployment process"\).*note 1 stays current.*without supersedes/);
+        expect(doubtful.calls.at(-1)?.state).toMatchObject({ replaced: { id: 1, topic: 'Deployment process' }, replacement: { topic: 'Release process' } });
+        const notes = (await doubtful.call('list', {})).structuredContent?.notes as { id: number; superseded_by?: number }[];
+        expect(notes).toEqual([expect.objectContaining({ id: 1 })]);
+        expect(notes[0]!.superseded_by).toBeUndefined();
+        expect(logged('memory_gate').at(-1)).toMatchObject({ verdict: 'supersede_doubtful', refused: true, probabilities: { replaces: 0.89 }, existing_ids: [1] });
 
-        // The caller already says what it replaces, so "duplicate" is not a reason to stop it.
-        const replaced = await call('remember', { ...repeat, supersedes: 1 });
+        vi.restoreAllMocks();
+        const sure = gated({ replaces: 0.9 }, 'enforce');
+        await sure.call('remember', first);
+        const replaced = await sure.call('remember', { ...repeat, supersedes: 1 });
         expect(replaced.isError).toBeUndefined();
         expect(replaced.structuredContent?.supersedes).toBe(1);
+    });
+
+    it('still refuses a replacement that duplicates another current note', async () => {
+        const { call } = gated({ duplicate: 0.93, closest: '#1', replaces: 1 }, 'enforce');
+        await call('remember', first);
+        await call('remember', { topic: 'Office plants', text: 'Water the ferns on Fridays.', kind: 'note' });
+        const refused = await call('remember', { ...repeat, supersedes: 2 });
+        expect(refused.isError).toBe(true);
+        expect(refused.content[0]!.text).toMatch(/duplicates note 1 \("Deployment process"\)/);
     });
 
     it('refuses a duplicate in enforce mode and lets a useful standalone save through', async () => {
@@ -161,8 +175,8 @@ describe('the decision gate on supersede and forget', () => {
         expect(refused.content[0]!.text).toMatch(/contradicted by note 2.*supersede with id 2 and supersedes 1/);
     });
 
-    it('refuses a supersede under replacesMin 0.60 and allows it at 0.60', async () => {
-        for (const [replaces, refused] of [[0.59, true], [0.6, false]] as const) {
+    it('refuses a supersede under replacesMin 0.90 and allows it at 0.90', async () => {
+        for (const [replaces, refused] of [[0.89, true], [0.9, false]] as const) {
             const { call } = gated({ replaces }, 'enforce');
             await call('remember', first);
             await call('remember', repeat);
@@ -185,7 +199,7 @@ describe('the decision gate on supersede and forget', () => {
     });
 
     it('lets a note that already has a replacement be forgotten without asking Jev', async () => {
-        const { call, calls } = gated({}, 'enforce');
+        const { call, calls } = gated({ replaces: 1 }, 'enforce');
         await call('remember', first);
         await call('remember', { ...repeat, supersedes: 1 });
         const before = calls.length;

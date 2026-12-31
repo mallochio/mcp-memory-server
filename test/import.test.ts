@@ -121,14 +121,19 @@ describe('remember_url', () => {
         expect(prompts).toHaveLength(1);
     });
 
-    it('replaces the earlier note when arXiv has a newer version', async () => {
+    it('replaces the earlier note when arXiv has a newer version or the user reads it again, without asking the gate', async () => {
+        // The gate would refuse any replacement it was asked about, but re-reading the same work needs no question.
+        const { jev, calls } = scriptedJev({ worth_saving: 1, replaces: 0 });
         const pages = arxivPages(1);
         const { web } = fakeWeb(pages);
-        const { call } = connect({ web });
+        const { call } = connect({ web, gate: { jev, mode: 'enforce' } });
         const first = await call('remember_url', { url: ABS });
         Object.assign(pages, arxivPages(2));
         const second = await call('remember_url', { url: ABS });
         expect(second.structuredContent).toMatchObject({ source: `${ABS}v2`, supersedes: first.structuredContent?.id });
+        const again = await call('remember_url', { url: ABS, focus: 'ranking notes', supersedes: second.structuredContent?.id });
+        expect(again.structuredContent).toMatchObject({ source: `${ABS}v2`, supersedes: second.structuredContent?.id });
+        expect(calls.filter(asked => 'replaces' in asked.questions)).toEqual([]);
     });
 
     it('labels a paywalled paper as abstract only and does not duplicate it by DOI', async () => {

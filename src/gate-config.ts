@@ -65,8 +65,13 @@ export const GATE = {
         notWorthRejectBelow: 0.01
     },
     supersede: {
-        /** P(the new note really replaces the old one) below this: refuse, tell the agent to keep both. */
-        replacesMin: 0.6
+        /**
+         * P(the new note really replaces the old one) below this: refuse, and the old note stays current.
+         * Asked by supersede and by remember with supersedes. Replaying the 261 replacements saved from
+         * 24 to 31 Dec 2026: 0.60 refused 1 (a wrong one), 0.90 refuses 6, most of which replaced a note on
+         * another subject. A note wrongly left current costs less than one wrongly hidden.
+         */
+        replacesMin: 0.9
     },
     forget: {
         /** P(the task or deadline has ended) needed to allow a forget. Far stricter than any save threshold. */
