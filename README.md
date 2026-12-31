@@ -33,7 +33,7 @@ Both ask TypeSafe's Jev, which answers yes/no and multiple-choice questions with
 - If the key is missing or Jev fails or times out (10 s), the write goes ahead and a `memory_gate_fail_open` line says why.
 - Secrets are refused before anything is sent to Jev. Each gate check costs about $0.00001 to $0.00003.
 
-**Sweep.** Mondays at 04:00 UTC (`0 4 * * 1`), Jev reviews up to 38 groups of up to 12 shared notes using stored embeddings. The 0.40 cutoff is for human review only. Usage and age never authorize changes. Set `MEMORY_SWEEP_MODE` to `preview` in `wrangler.jsonc` and redeploy to stop automatic changes without disabling reports or the normal write gate. Only `apply` enables changes.
+**Sweep.** Stopped since 31 Dec 2026: the gate checks every replacement, and its one run applied nothing. Its reports stay readable with `sweep_report`. To restart it, set `crons` in `wrangler.jsonc` back to `["0 4 * * 1"]` (Mondays 04:00 UTC) and redeploy. When it runs, Jev reviews up to 38 groups of up to 12 shared notes using stored embeddings. The 0.40 cutoff is for human review only. Usage and age never authorize changes. Set `MEMORY_SWEEP_MODE` to `preview` in `wrangler.jsonc` and redeploy to stop automatic changes without disabling reports or the normal write gate. Only `apply` enables changes; it is set to `preview` while the sweep is stopped.
 
 The sweep checks up to five pairs separately and changes at most three notes. Both endpoints must be current, unlinked, untruncated and in the same project, with increasing ids and save times. Jev must identify the newer note with probability and confidence ≥ 0.98, confirm the specific action at ≥ 0.99 and score the risk of losing current information ≤ 0.01. These are conservative policy limits, not measured accuracy.
 
@@ -93,7 +93,7 @@ The GitHub token is used once to read the user's login and ID and is not stored.
 | `OAUTH_KV` | KV binding | OAuth state, clients, grants and tokens |
 | `DB` | D1 binding | The notes, their embeddings, and usage counts |
 | `OPENCODE_GO_API_KEY` | secret (optional) | Without Jev the gate allows normal writes, the sweep changes no notes, and `remember_url` saves nothing |
-| `MEMORY_SWEEP_MODE` | var | `apply` (as deployed) or `preview` |
+| `MEMORY_SWEEP_MODE` | var | `preview` (as deployed, sweep stopped) or `apply` |
 | `MEMORY_GATE_MODE` | var | `enforce` (as deployed) or `log-only` |
 | `AI` | Workers AI binding | Embeds notes and queries with `@cf/baai/bge-small-en-v1.5`; for `remember_url`, converts pages and PDFs to text and extracts notes |
 | `assets` | Static assets (`public/`) | The server icons (`icon-512.png`, `icon-64.png`), served without sign-in and listed in `icons` of the initialize response |

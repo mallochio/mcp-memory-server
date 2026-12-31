@@ -223,7 +223,7 @@ export default {
         return providerFor(new URL('/mcp', request.url).href).fetch(request, env, ctx);
     },
 
-    /** The weekly cron trigger in wrangler.jsonc. A failure is logged and the next week runs as usual. */
+    /** The sweep's cron trigger in wrangler.jsonc, stopped for now. A failure is logged and the next run goes ahead as usual. */
     async scheduled(_controller: ScheduledController, env: AuthEnv, ctx: ExecutionContext): Promise<void> {
         ctx.waitUntil(
             env.MEMORY.getByName('sweep')

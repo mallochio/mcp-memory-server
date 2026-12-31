@@ -29,10 +29,11 @@
       "binding": "OAUTH_KV"
     }
   ],
-  // Weekly sweep, Mondays 04:00 UTC. Anything except "apply" is report-only.
-  "triggers": { "crons": ["0 4 * * 1"] },
+  // The weekly sweep is stopped (31 Dec 2026): the write gate now checks every replacement, and its
+  // one run applied nothing. To restart it, set crons to ["0 4 * * 1"]. Anything except "apply" is report-only.
+  "triggers": { "crons": [] },
   "vars": {
-    "MEMORY_SWEEP_MODE": "apply",
+    "MEMORY_SWEEP_MODE": "preview",
     // Comma-separated hostnames whose browser Origin may call /mcp (port-agnostic).
     // Requests with no Origin header (non-browser MCP clients) are always allowed.
     "ALLOWED_ORIGIN_HOSTNAMES": "mcp-memory.siddsantham.workers.dev,localhost,127.0.0.1,[::1]",
